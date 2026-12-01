@@ -311,3 +311,138 @@ def test_use_state_ledger_false_and_constrained_only_commit() -> None:
     )
     assert len(res_sparse["metadata"]["state_commit_records"]) == 1
     assert res_sparse["metadata"]["state_commit_records"][0]["units"] == [1]
+
+
+def test_select_balanced_count_10_across_four_types() -> None:
+    from learnbyai_research.longgenbench import select_balanced_count
+
+    dataset = []
+    for t in ("Week", "Floor", "Menu Week", "Block"):
+        for k in range(100):
+            dataset.append({"type": t, "number": 4, "prompt": f"{t} {k}", "prefix": ""})
+
+    indices = select_balanced_count(dataset, 10)
+    assert len(indices) == 10
+    assert indices == [0, 1, 2, 100, 101, 102, 200, 201, 300, 301]
+
+
+def test_run_longgen_stateful_and_cli_parser() -> None:
+    from learnbyai_research.longgenbench import LongGenTask
+    from learnbyai_research.longgenbench_v2 import run_longgen_stateful
+    from scripts.eval_longgenbench import build_parser as build_eval_parser
+    from scripts.run_longgenbench import build_parser as build_run_parser
+
+    run_args = build_run_parser().parse_args(
+        [
+            "--dataset",
+            "dummy.json",
+            "--run-dir",
+            "dummy_out",
+            "--systems",
+            "v2_contractflow",
+            "v2_state_ledger",
+            "--num-tasks",
+            "10",
+        ]
+    )
+    assert run_args.systems == ["v2_contractflow", "v2_state_ledger"]
+    assert run_args.num_tasks == 10
+    assert run_args.plan_max_output_tokens is None
+
+    eval_args = build_eval_parser().parse_args(
+        [
+            "--dataset",
+            "dummy.json",
+            "--run-dir",
+            "dummy_out",
+            "--systems",
+            "v2_contractflow",
+            "v2_state_ledger",
+            "--num-tasks",
+            "10",
+        ]
+    )
+    assert eval_args.num_tasks == 10
+
+    def _mk_client():
+        hist: list[dict] = []
+
+        class _Client:
+            model = "mock-9b"
+
+            def complete(
+                self,
+                prompt: str,
+                *,
+                system: str | None = None,
+                temperature: float = 0.0,
+                response_format: str | None = None,
+                max_output_tokens: int = 1024,
+            ) -> str:
+                hist.append(
+                    {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 50,
+                        "total_tokens": 150,
+                        "elapsed_seconds": 0.1,
+                        "response_format": response_format,
+                    }
+                )
+                if prompt.startswith("CONTRACTFLOW_SPARSE_CONTRACT_JSON"):
+                    return json.dumps(
+                        {
+                            "global_brief": "Write 2 floors.",
+                            "total_units": 2,
+                            "unit_label": "Floor",
+                            "unit_titles": {},
+                            "global_invariants": [],
+                            "rules": [
+                                {"scope": "single", "index": 1, "obligation": "Include gym."}
+                            ],
+                        }
+                    )
+                if prompt.startswith("CONTRACTFLOW_DRAFT"):
+                    return "<<<UNIT 1>>>\n" + ("floor one gym " * 8) + "\n<<<END UNIT 1>>>\n<<<UNIT 2>>>\n" + ("floor two lounge " * 8) + "\n<<<END UNIT 2>>>"
+                if prompt.startswith("CONTRACTFLOW_REVIEW_UNITS_JSON"):
+                    return json.dumps(
+                        {"results": [{"index": 1, "passed": True, "missing_obligations": [], "issues": []}]}
+                    )
+                if prompt.startswith("CONTRACTFLOW_STATE_LEDGER_DELTA_JSON"):
+                    return json.dumps(
+                        {
+                            "add": [{"unit": 1, "category": "entity", "statement": "Floor 1 has a gym."}],
+                            "revise": [],
+                            "deprecate": [],
+                        }
+                    )
+                raise AssertionError(prompt[:60])
+
+            def completion_history(self):
+                return list(hist)
+
+        return _Client()
+
+    task = LongGenTask(
+        dataset_index=100,
+        prompt="Write 2 floors, each at least 20 words. Floor 1 has a gym.",
+        segment_type="Floor",
+        segment_count=2,
+        prefix="Building Plan:\n",
+        minimum_words=20,
+    )
+    out = run_longgen_stateful(
+        task,
+        _mk_client(),
+        config=StatefulFlowConfig(batch_size=2, use_state_ledger=True),
+        review_llm=_mk_client(),
+        repair_llm=_mk_client(),
+        state_llm=_mk_client(),
+    )
+    assert "#*#" in out["final_text"]
+    assert out["state_ledger"]["entries"][0]["statement"] == "Floor 1 has a gym."
+    bd = out["metadata"]["stage_token_breakdown"]
+    assert bd["compile"]["calls"] == 1
+    assert bd["draft"]["calls"] == 1
+    assert bd["review"]["calls"] == 1
+    assert bd["repair"]["calls"] == 0
+    assert bd["state_commit"]["calls"] == 1

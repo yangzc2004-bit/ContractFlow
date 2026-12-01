@@ -81,6 +81,47 @@ def select_balanced_indices(
     return selected
 
 
+def select_balanced_count(
+    dataset: list[dict[str, Any]],
+    total_count: int,
+    *,
+    segment_types: Iterable[str] | None = None,
+) -> list[int]:
+    """Select an exact total_count of tasks balanced round-robin across segment types."""
+    if total_count <= 0:
+        raise ValueError("total_count must be positive")
+    target_types = (
+        tuple(segment_types)
+        if segment_types is not None
+        else infer_segment_types(dataset)
+    )
+    by_type: dict[str, list[int]] = {name: [] for name in target_types}
+    for index, item in enumerate(dataset):
+        segment_type = str(item.get("type", ""))
+        if segment_type in by_type:
+            by_type[segment_type].append(index)
+
+    picked: list[int] = []
+    cursor = 0
+    while len(picked) < total_count:
+        added_in_round = False
+        for name in target_types:
+            if cursor < len(by_type[name]):
+                picked.append(by_type[name][cursor])
+                added_in_round = True
+                if len(picked) >= total_count:
+                    break
+        if not added_in_round:
+            break
+        cursor += 1
+
+    if len(picked) < total_count:
+        raise ValueError(
+            f"dataset only contains {len(picked)} matching items (< requested {total_count})"
+        )
+    return sorted(picked)
+
+
 def task_from_dataset_item(dataset_index: int, item: dict[str, Any]) -> LongGenTask:
     prompt = str(item["prompt"])
     minimum_words = parse_minimum_words(prompt)

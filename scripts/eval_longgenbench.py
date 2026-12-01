@@ -19,6 +19,7 @@ from learnbyai_research.io_utils import read_json, write_json
 from learnbyai_research.llm import OpenAICompatibleClient
 from learnbyai_research.longgenbench import (
     load_dataset,
+    select_balanced_count,
     select_balanced_indices,
     task_from_dataset_item,
     task_id,
@@ -59,6 +60,7 @@ def select_indices(
     *,
     run_all: bool,
     per_type: int | None,
+    num_tasks: int | None = None,
     indices: list[int] | None,
 ) -> list[int]:
     if run_all:
@@ -68,9 +70,11 @@ def select_indices(
             if index < 0 or index >= len(dataset):
                 raise ValueError(f"dataset index out of range: {index}")
         return list(indices)
+    if num_tasks is not None:
+        return select_balanced_count(dataset, num_tasks)
     if per_type is not None:
         return select_balanced_indices(dataset, per_type)
-    raise ValueError("one of --all, --per-type, or --indices is required")
+    raise ValueError("one of --all, --per-type, --num-tasks, or --indices is required")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,6 +87,11 @@ def build_parser() -> argparse.ArgumentParser:
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--all", action="store_true")
     selection.add_argument("--per-type", type=positive_int)
+    selection.add_argument(
+        "--num-tasks",
+        type=positive_int,
+        help="Exact total number of tasks balanced round-robin across the 4 LongGenBench task types.",
+    )
     selection.add_argument("--indices", nargs="+", type=int)
     parser.add_argument(
         "--mode",
@@ -169,6 +178,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         dataset,
         run_all=bool(getattr(args, "all", False)),
         per_type=getattr(args, "per_type", None),
+        num_tasks=getattr(args, "num_tasks", None),
         indices=getattr(args, "indices", None),
     )
     run_dir = Path(args.run_dir)

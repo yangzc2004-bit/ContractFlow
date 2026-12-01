@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from learnbyai_research.contractflow_stateful import StatefulFlowConfig
 from learnbyai_research.contractflow_v2 import (
     DocumentContract,
     FlowConfig,
@@ -29,6 +30,7 @@ from learnbyai_research.longgenbench import (
     load_dataset,
     run_direct,
     run_harness,
+    select_balanced_count,
     select_balanced_indices,
     task_from_dataset_item,
     task_id,
@@ -37,6 +39,7 @@ from learnbyai_research.longgenbench import (
 from learnbyai_research.longgenbench_optimized import run_harness_optimized
 from learnbyai_research.longgenbench_v2 import (
     compile_longgen_v2_contract,
+    run_longgen_stateful,
     run_longgen_v2,
 )
 
@@ -46,6 +49,12 @@ V2_SYSTEMS = {
     "v2_no_contract",
     "v2_no_review_repair",
     "v2_neither",
+}
+
+STATEFUL_V2_SYSTEMS = {
+    "v2_state_ledger",
+    "v2_state_ledger_sparse",
+    "v2_stateful_no_ledger",
 }
 
 _CONTRACT_CACHE_LOCK = threading.Lock()
@@ -138,6 +147,7 @@ def select_indices(
     *,
     run_all: bool,
     per_type: int | None,
+    num_tasks: int | None = None,
     indices: list[int] | None,
 ) -> list[int]:
     if run_all:
@@ -147,9 +157,11 @@ def select_indices(
             if index < 0 or index >= len(dataset):
                 raise ValueError(f"dataset index out of range: {index}")
         return list(indices)
+    if num_tasks is not None:
+        return select_balanced_count(dataset, num_tasks)
     if per_type is not None:
         return select_balanced_indices(dataset, per_type)
-    raise ValueError("one of --all, --per-type, or --indices is required")
+    raise ValueError("one of --all, --per-type, --num-tasks, or --indices is required")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -170,6 +182,9 @@ def build_parser() -> argparse.ArgumentParser:
             "v2_no_contract",
             "v2_no_review_repair",
             "v2_neither",
+            "v2_state_ledger",
+            "v2_state_ledger_sparse",
+            "v2_stateful_no_ledger",
         ],
         required=True,
     )
@@ -180,10 +195,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run every item in the dataset (e.g., all 400 items in 16K or 32K).",
     )
     selection.add_argument("--per-type", type=positive_int)
+    selection.add_argument(
+        "--num-tasks",
+        type=positive_int,
+        help="Exact total number of tasks balanced round-robin across the 4 LongGenBench task types (e.g., --num-tasks 10).",
+    )
     selection.add_argument("--indices", nargs="+", type=int)
     parser.add_argument("--workers", type=positive_int, default=4)
     parser.add_argument("--batch-size", type=positive_int, default=8)
-    parser.add_argument("--plan-max-output-tokens", type=positive_int, default=2048)
+    parser.add_argument(
+        "--plan-max-output-tokens",
+        type=positive_int,
+        default=None,
+        help="Max output tokens for contract compilation (defaults to 4096 for stateful v2, 2048 otherwise).",
+    )
     parser.add_argument(
         "--plan-chunk-size",
         type=positive_int,
@@ -194,6 +219,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--review-max-output-tokens", type=positive_int, default=4096)
     parser.add_argument("--repair-max-output-tokens", type=positive_int, default=4096)
     parser.add_argument("--direct-max-output-tokens", type=positive_int, default=16384)
+    parser.add_argument("--state-ledger-max-chars", type=positive_int, default=5000)
+    parser.add_argument("--state-update-max-output-tokens", type=positive_int, default=1280)
+    parser.add_argument("--max-ledger-adds-per-window", type=int, default=6)
     parser.add_argument(
         "--no-llm-plan",
         action="store_true",
@@ -236,6 +264,7 @@ def run(args: argparse.Namespace) -> None:
         dataset,
         run_all=bool(getattr(args, "all", False)),
         per_type=getattr(args, "per_type", None),
+        num_tasks=getattr(args, "num_tasks", None),
         indices=getattr(args, "indices", None),
     )
     jobs = [(system, index) for index in indices for system in args.systems]
@@ -278,6 +307,9 @@ def generate_one(
         return "skipped"
     error_path = run_dir / "errors" / system / f"{tid}.json"
     client = OpenAICompatibleClient.from_env("AUTHOR")
+    plan_tokens = getattr(args, "plan_max_output_tokens", None) or (
+        4096 if system in STATEFUL_V2_SYSTEMS else 2048
+    )
     try:
         if system == "direct":
             output = run_direct(
@@ -285,11 +317,38 @@ def generate_one(
                 client,
                 max_output_tokens=args.direct_max_output_tokens,
             )
+        elif system in STATEFUL_V2_SYSTEMS:
+            cfg = StatefulFlowConfig(
+                batch_size=args.batch_size,
+                plan_max_output_tokens=plan_tokens,
+                plan_retry_cap_tokens=max(8_192, plan_tokens * 2),
+                generation_max_output_tokens=args.generation_max_output_tokens,
+                review_max_output_tokens=args.review_max_output_tokens,
+                repair_max_output_tokens=args.repair_max_output_tokens,
+                max_singleton_retries=args.max_singleton_retries,
+                use_contracts=True,
+                use_review_repair=True,
+                use_state_ledger=(system != "v2_stateful_no_ledger"),
+                commit_constrained_windows_only=(system == "v2_state_ledger_sparse"),
+                state_ledger_max_chars=getattr(args, "state_ledger_max_chars", 5000),
+                state_update_max_output_tokens=getattr(args, "state_update_max_output_tokens", 1280),
+                max_ledger_adds_per_window=getattr(args, "max_ledger_adds_per_window", 6),
+            )
+            output = run_longgen_stateful(
+                task,
+                client,
+                config=cfg,
+                review_llm=OpenAICompatibleClient.from_env("AUTHOR"),
+                repair_llm=OpenAICompatibleClient.from_env("AUTHOR"),
+                state_llm=OpenAICompatibleClient.from_env("AUTHOR"),
+                checkpoint_path=run_dir / "checkpoints" / system / f"{tid}.json",
+            )
+            output["system"] = system
         elif system in V2_SYSTEMS:
             cfg = FlowConfig(
                 batch_size=args.batch_size,
-                plan_max_output_tokens=args.plan_max_output_tokens,
-                plan_retry_cap_tokens=max(8_192, args.plan_max_output_tokens * 2),
+                plan_max_output_tokens=plan_tokens,
+                plan_retry_cap_tokens=max(8_192, plan_tokens * 2),
                 generation_max_output_tokens=args.generation_max_output_tokens,
                 review_max_output_tokens=args.review_max_output_tokens,
                 repair_max_output_tokens=args.repair_max_output_tokens,
@@ -319,9 +378,12 @@ def generate_one(
                 task,
                 client,
                 config=cfg,
+                review_llm=OpenAICompatibleClient.from_env("AUTHOR"),
+                repair_llm=OpenAICompatibleClient.from_env("AUTHOR"),
                 precompiled_contract=precompiled_contract,
                 checkpoint_path=run_dir / "checkpoints" / system / f"{tid}.json",
             )
+            output["system"] = system
             if contract_cache_path is not None:
                 meta = output.setdefault("metadata", {})
                 meta["contract_cache_path"] = str(contract_cache_path)
@@ -333,6 +395,17 @@ def generate_one(
                         *shared_compile_history,
                         *meta.get("completion_history", []),
                     ]
+                    if "stage_token_breakdown" in meta:
+                        p = sum(int(h.get("prompt_tokens") or 0) for h in shared_compile_history)
+                        c = sum(int(h.get("completion_tokens") or 0) for h in shared_compile_history)
+                        t = sum(int(h.get("total_tokens") or 0) for h in shared_compile_history)
+                        meta["stage_token_breakdown"]["compile"] = {
+                            "calls": len(shared_compile_history),
+                            "prompt_tokens": p,
+                            "completion_tokens": c,
+                            "total_tokens": t or (p + c),
+                            "elapsed_seconds": shared_compile_elapsed,
+                        }
         elif system == "contractflow_optimized":
             output = run_harness_optimized(
                 task,
@@ -350,7 +423,7 @@ def generate_one(
                 task,
                 client,
                 batch_size=args.batch_size,
-                plan_max_output_tokens=args.plan_max_output_tokens,
+                plan_max_output_tokens=plan_tokens,
                 generation_max_output_tokens=args.generation_max_output_tokens,
                 review_max_output_tokens=args.review_max_output_tokens,
                 repair_max_output_tokens=args.repair_max_output_tokens,
