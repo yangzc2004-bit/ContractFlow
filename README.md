@@ -78,6 +78,9 @@ review and repair.
 
 ```text
 learnbyai_research/
+  contractflow_v2.py                 Sparse contract compiler and v2 flow engine
+  state_ledger.py                    Domain-agnostic incremental DeltaStateLedger
+  contractflow_stateful.py           Stateful ContractFlow (v2 + DeltaStateLedger)
   longgenbench.py                    ContractFlow and LongGen task utilities
   longgenbench_agentwrite.py         AgentWrite adaptation
   longgenbench_cogwriter_official.py Official CogWriter integration
@@ -243,6 +246,9 @@ MoreLongWrite 用于检验 ContractFlow 能否迁移到不带人工结构化约�
 
 ```text
 learnbyai_research/
+  contractflow_v2.py                 稀疏契约编译器与 v2 分段执行引擎
+  state_ledger.py                    通用增量状态账本（DeltaStateLedger）
+  contractflow_stateful.py           状态感知版 ContractFlow（v2 + DeltaStateLedger）
   longgenbench.py                    ContractFlow 与 LongGen 任务工具
   longgenbench_agentwrite.py         AgentWrite 适配
   longgenbench_cogwriter_official.py 官方 CogWriter 集成
