@@ -830,9 +830,11 @@ def test_global_invariants_in_review_repair_and_open_ended_range() -> None:
     from learnbyai_research.contractflow_v2 import parse_sparse_contract_payload
 
     compile_prompt = build_sparse_contract_prompt("Write a 6-section specification.")
+    assert "Context-isolation rule:" in compile_prompt
+    assert "roster of core named entities/components/subjects" in compile_prompt
     assert "Preserve exact technical specifications verbatim" in compile_prompt
     assert "mid-document revision, state change, or policy update" in compile_prompt
-    assert "foundational definitions, conventions, or constraints" in compile_prompt
+    assert "foundational definitions, conventions, constraints" in compile_prompt
 
     # Open-ended suffix range (end=None) expands cleanly through total_units
     parsed = parse_sparse_contract_payload(
@@ -864,6 +866,7 @@ def test_global_invariants_in_review_repair_and_open_ended_range() -> None:
     assert "GLOBAL_INVARIANTS:" in review_prompt
     assert "Use symbol eta for step size; exclude symbol alpha." in review_prompt
     assert "takes precedence for any explicitly updated scope" in review_prompt
+    assert "never treat prose discussion as a substitute for an explicitly required concrete deliverable" in review_prompt
 
     single_rep = build_unit_repair_prompt(
         parsed,

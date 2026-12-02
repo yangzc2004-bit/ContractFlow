@@ -237,8 +237,9 @@ Rules for accuracy:
 - Use only four scopes: "all", "single", "range", or "every".
 - Extract EVERY explicit localized requirement stated in USER_REQUEST into "rules".
 - Put general style/consistency/domain rules into "global_invariants" (or scope "all"), NOT into localized rules, and do NOT duplicate them as full-document "range" or "every" rules.
-- If USER_REQUEST establishes foundational definitions, conventions, or constraints in an opening unit that govern the rest of the document, include the establishment requirement on that unit AND keep the governing rules in "global_invariants".
-- When USER_REQUEST introduces a mid-document revision, state change, or policy update that takes effect from unit k onward (or across units k through m), encode it as a "range" rule ("start": k, "end": total_units or m)—not just "single"—and preserve both what changes and any explicitly unchanged scope or exception.
+- Context-isolation rule: each unit is drafted in isolation and sees ONLY "global_brief", "global_invariants", and its own "obligations" (never other units' obligations or prose).
+- Therefore, whenever USER_REQUEST establishes foundational definitions, conventions, constraints, OR a roster of core named entities/components/subjects with their baseline attributes or parameters (in any early unit or globally), include the localized introduction rule if specified AND place those complete definitions, entity names, and baseline attributes verbatim in "global_invariants" so every downstream unit can reference them accurately.
+- When USER_REQUEST introduces a mid-document revision, state change, or policy update that takes effect from unit k onward (or across units k through m), encode it as a "range" rule ("start": k, "end": total_units or m)—never only "single"—and preserve both the updated values and any explicitly unchanged entities or scopes so downstream synthesis or summary units apply the exact post-update state.
 - Do NOT put outer section-heading or delimiter formatting syntax (such as Markdown `##`, `**...**`, or `---` separators) into "global_invariants" or "rules", because section framing is handled externally.
 - All unit indices are 1-based (1 through total_units).
 - Read starting baselines, numbering order, and inclusive bounds carefully.
@@ -247,7 +248,7 @@ Rules for accuracy:
 - Double-check that every integer field ("index", "start", "end", "step") matches the exact numbers in your "derivation" and "obligation".
 - If a rule spans positions separated by a constant stride (e.g., jumping by a fixed offset along a schedule or 2D grid), use scope "every" with exact "start", "end", and "step".
 - Keep each "obligation" concrete, faithful to USER_REQUEST, and free of invented details.
-- Preserve exact technical specifications verbatim inside "global_invariants" and "obligation"—including exact definitions, prohibited/excluded terms or symbols, notation or formula conventions, numeric constants, entity attributes, and exact required table/schema column names. Never replace concrete constraints with vague summaries.
+- Preserve exact technical specifications verbatim inside "global_invariants" and "obligation"—including exact definitions, prohibited/excluded terms or symbols, notation or formula conventions, numeric constants, entity names and attributes, and exact required deliverable formats (such as Markdown tables with exact column headers and required entity rows). Never replace concrete constraints with vague summaries.
 - Write "global_brief", "unit_label", "unit_titles", "global_invariants", and every "obligation" strictly in the same language as USER_REQUEST.
 - Preserve every proper noun, entity/project/organization/character name, and core premise from USER_REQUEST verbatim in "global_brief" (never drop or translate named entities).
 - When "total_units" is not explicitly fixed in USER_REQUEST, choose a natural number of chapters/sections proportional to the requested document length (roughly 500-1,200 words or CJK characters per unit).
@@ -481,7 +482,7 @@ REQUIREMENTS:
 - Output every requested index exactly once.
 - Write all prose strictly in the same language as GLOBAL_BRIEF.
 - Each unit must stay strictly within {min_w} to {max_w} words (or individual characters, not words or tokens, for non-space-delimited scripts such as CJK) of final reader-facing prose; do NOT exceed {max_w}.
-- Fulfill every listed obligation naturally in its assigned unit.
+- Fulfill every listed obligation naturally in its assigned unit; when an obligation specifies a concrete deliverable (such as an actual Markdown table, exact named entities/rows/columns, exact formula/values, or explicit answers), produce that exact deliverable rather than merely discussing it in prose.
 - Follow every applicable rule in GLOBAL_INVARIANTS faithfully: state domain definitions, terminology, notation, and factual rules clearly whenever relevant, while never echoing meta-instructions or boilerplate disclaimers verbatim.
 - If a unit's obligation specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow the obligation for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.
 - Vary phrasing, structure, and concrete details across units; do not copy boilerplate sentences verbatim from previous units.
@@ -535,6 +536,7 @@ UNIT_OBLIGATIONS (must be clearly included):
 REQUIREMENTS:
 - Write strictly in the same language as GLOBAL_BRIEF.
 - Stay strictly within {unit.min_words} to {unit.max_words} words (or individual characters, not words or tokens, for non-space-delimited scripts such as CJK) of final reader-facing prose; do NOT exceed {unit.max_words}.
+- Fulfill every listed obligation; when an obligation specifies a concrete deliverable (such as an actual Markdown table, exact named entities/rows/columns, exact formula/values, or explicit answers), produce that exact deliverable rather than merely discussing it in prose.
 - Follow every applicable rule in GLOBAL_INVARIANTS faithfully: state domain definitions, terminology, notation, and factual rules clearly whenever relevant, while never echoing meta-instructions or boilerplate disclaimers verbatim.
 - If UNIT_OBLIGATIONS specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow UNIT_OBLIGATIONS for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.
 - Vary phrasing and concrete details; do not copy boilerplate sentences verbatim from previous units.
@@ -601,7 +603,8 @@ UNITS_JSON:
 Check whether each unit clearly fulfills every listed obligation in its `obligations` field and does not contradict any applicable rule in GLOBAL_INVARIANTS (where a unit's listed obligation takes precedence for any explicitly updated scope).
 Treat each unit's `obligations` list as authoritative: verify whether the unit's text satisfies those obligations and respects applicable GLOBAL_INVARIANTS.
 Never question, recalculate, or reject an assigned obligation, and never ask to remove content that fulfills a listed obligation.
-Accept clear paraphrases. Do not fail a unit for minor style preferences, harmless extra detail, or global invariants that do not apply to the unit's topic.
+Accept clear prose paraphrases, EXCEPT never treat prose discussion as a substitute for an explicitly required concrete deliverable: mark `"passed": false` if the unit omits a required Markdown table, drops required named entities/rows/columns, contradicts a defined formula/attribute/value, or leaves an explicitly required question unanswered.
+Do not fail a unit for minor style preferences, harmless extra detail, or global invariants that do not apply to the unit's topic.
 
 Return valid JSON only:
 {{
