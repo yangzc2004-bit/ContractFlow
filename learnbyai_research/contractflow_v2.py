@@ -85,6 +85,7 @@ class DocumentContract:
     units: list[UnitContract]
     compiler_mode: str = "sparse_ir"
     state_watches: list[StateWatch] = field(default_factory=list)
+    source_prompt: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -98,6 +99,8 @@ class DocumentContract:
         }
         if self.state_watches:
             payload["state_watches"] = [watch.to_dict() for watch in self.state_watches]
+        if self.source_prompt:
+            payload["source_prompt"] = self.source_prompt
         return payload
 
 
@@ -114,8 +117,9 @@ class FlowConfig:
     length_retry_ratio: float = 0.7
     draft_temperature: float = 0.2
     rolling_state_chars: int = 800
-    max_frozen_entries_per_unit: int = 8
+    max_frozen_entries_per_unit: int = 16
     max_frozen_entry_chars: int = 240
+    preserve_source_prompt_max_words: int = 1_200
     use_contracts: bool = True
     use_review_repair: bool = True
     use_state_memory: bool = True
@@ -500,6 +504,20 @@ def _format_frozen_state_section(frozen_state: list[str] | None) -> str:
     )
 
 
+def _format_source_request_section(
+    contract: DocumentContract,
+    *,
+    use_contracts: bool = True,
+) -> str:
+    if not use_contracts or not contract.source_prompt.strip():
+        return ""
+    return (
+        "\nSOURCE_REQUEST (original user specification — consult for exact wording, "
+        "definitions, numeric bounds, distinctness rules, formulas, and table schemas alongside unit obligations):\n"
+        f"{contract.source_prompt.strip()}\n"
+    )
+
+
 def build_state_extract_prompt(
     contract: DocumentContract,
     unit: UnitContract,
@@ -507,8 +525,9 @@ def build_state_extract_prompt(
     track: str,
     *,
     existing_frozen_state: list[str] | None = None,
-    max_entries: int = 6,
+    max_entries: int = 16,
 ) -> str:
+    source_section = _format_source_request_section(contract, use_contracts=True)
     prior_section = (
         "\nEXISTING_FROZEN_STATE (already recorded from earlier units — do NOT repeat unchanged entries):\n"
         + "\n".join(f"- {entry}" for entry in existing_frozen_state)
@@ -518,26 +537,28 @@ def build_state_extract_prompt(
     )
     return f"""CONTRACTFLOW_FREEZE_STATE_JSON
 
-Extract ONLY the concise, exact factual values or updated states newly established in UNIT_TEXT for the items requested in FIELDS_TO_FREEZE.
+Extract ONLY the concise, exact factual values or newly updated states established in UNIT_TEXT for the items requested in FIELDS_TO_FREEZE.
 Do NOT summarize narrative prose and do NOT repeat unchanged items from EXISTING_FROZEN_STATE.
+If UNIT_TEXT only audits, tabulates, summarizes, or repeats values already in EXISTING_FROZEN_STATE without establishing any NEW author-chosen values or NEW state revisions, return {{"entries": []}}.
 
 Return valid JSON only:
 {{
   "entries": [
-    "short self-contained key = exact value line"
+    "Entity or topic: key1 = exact value, key2 = exact value"
   ]
 }}
 
 Rules:
 - Return at most {max_entries} short, single-line entries.
+- Group related attributes of the same entity or worked example onto ONE concise line (e.g., "Entity-A: param1 = X, param2 = Y") so NO required parameter, entity, identifier, or value is ever dropped.
 - Record ONLY concrete instantiated values actually chosen or computed in UNIT_TEXT (never copy generic constraint intervals like "x ∈ [a, b]" or uninstantiated placeholders when concrete values are present).
 - Preserve every number, symbol, formula, identifier, entity name, and updated parameter verbatim as written in UNIT_TEXT.
-- If UNIT_TEXT applies a relative or conditional update to values in EXISTING_FROZEN_STATE, record the exact post-update values for the affected entities (and note unaffected entities only if explicitly audited).
+- If UNIT_TEXT applies a relative or conditional update to values in EXISTING_FROZEN_STATE, explicitly label each changed value as `(ACTIVE, updated from <old> -> <new>)` and verify the arithmetic step.
 - Write entries in the same language as GLOBAL_BRIEF.
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-{prior_section}
+{source_section}{prior_section}
 FIELDS_TO_FREEZE (from Unit {unit.index} - {unit.title}):
 {track}
 
@@ -571,6 +592,7 @@ def build_window_draft_prompt(
         if use_contracts and contract.global_invariants
         else "- Keep content concrete, coherent, and varied."
     )
+    source_section = _format_source_request_section(contract, use_contracts=use_contracts)
     frozen_section = _format_frozen_state_section(frozen_state) if use_contracts else ""
     frozen_req = (
         "\n- Reuse exact numbers, identifiers, and established values from FROZEN_STATE verbatim whenever referenced; never contradict or re-invent them."
@@ -593,7 +615,7 @@ Do not write any earlier or later unit.
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-
+{source_section}
 GLOBAL_INVARIANTS:
 {invariants_block}
 {frozen_section}
@@ -635,6 +657,7 @@ def build_singleton_draft_prompt(
         if use_contracts and contract.global_invariants
         else "- Keep content concrete, coherent, and varied."
     )
+    source_section = _format_source_request_section(contract, use_contracts=use_contracts)
     frozen_section = _format_frozen_state_section(frozen_state) if use_contracts else ""
     frozen_req = (
         "\n- Reuse exact numbers, identifiers, and established values from FROZEN_STATE verbatim whenever referenced; never contradict or re-invent them."
@@ -653,7 +676,7 @@ Write ONLY unit {unit.index} ({unit.title}) out of {contract.total_units}.
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-
+{source_section}
 GLOBAL_INVARIANTS:
 {invariants_block}
 {frozen_section}
@@ -730,9 +753,10 @@ UNITS_JSON:
         if contract.global_invariants
         else ""
     )
+    source_section = _format_source_request_section(contract, use_contracts=True)
     frozen_section = _format_frozen_state_section(frozen_state)
     frozen_clause = (
-        " Also verify that any referenced values, identifiers, or updated parameters match FROZEN_STATE verbatim (where later [Unit k] entries supersede earlier ones only for the explicitly updated scope)."
+        " Also verify that any referenced values, identifiers, or updated parameters match FROZEN_STATE verbatim (where later [Unit k] entries supersede earlier ones only for the explicitly updated scope), and check any arithmetic updates or calculations against FROZEN_STATE."
         if frozen_section
         else ""
     )
@@ -741,7 +765,7 @@ UNITS_JSON:
 Check whether each unit clearly fulfills every listed obligation in its `obligations` field and does not contradict any applicable rule in GLOBAL_INVARIANTS (where a unit's listed obligation takes precedence for any explicitly updated scope).{frozen_clause}
 Treat each unit's `obligations` list as authoritative: verify whether the unit's text satisfies those obligations and respects applicable GLOBAL_INVARIANTS.
 Never question, recalculate, or reject an assigned obligation, and never ask to remove content that fulfills a listed obligation.
-Accept clear prose paraphrases, EXCEPT never treat prose discussion as a substitute for an explicitly required concrete deliverable: mark `"passed": false` if the unit omits a required Markdown table, drops required named entities/rows/columns, leaves a required chosen parameter as an uninstantiated interval/range (`[a, b]`) or placeholder (`XXX`) instead of committing to a concrete valid value, violates an explicit numeric range, inequality, distinctness, or identifier-format constraint, contradicts a defined formula/attribute/value, or leaves an explicitly required question unanswered.
+Accept clear prose paraphrases, EXCEPT never treat prose discussion as a substitute for an explicitly required concrete deliverable: mark `"passed": false` if the unit omits a required Markdown table, drops required named entities/rows/columns, leaves a required chosen parameter as an uninstantiated interval/range (`[a, b]`) or placeholder (`XXX`) instead of committing to a concrete valid value, violates an explicit numeric range, inequality, distinctness, or identifier-format constraint, makes an arithmetic error when updating or computing from established values, contradicts a defined formula/attribute/value, or leaves an explicitly required question unanswered.
 Do not fail a unit for minor style preferences, harmless extra detail, or global invariants that do not apply to the unit's topic.
 
 Return valid JSON only:
@@ -753,7 +777,7 @@ Return valid JSON only:
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-{invariants_section}{frozen_section}
+{source_section}{invariants_section}{frozen_section}
 UNITS_JSON:
 {json.dumps(items, ensure_ascii=False)}
 """
@@ -775,6 +799,7 @@ def build_unit_repair_prompt(
         if use_contracts and contract.global_invariants
         else ""
     )
+    source_section = _format_source_request_section(contract, use_contracts=use_contracts)
     frozen_section = _format_frozen_state_section(frozen_state) if use_contracts else ""
     frozen_req = (
         "\n- Reuse exact values, identifiers, and active parameters from FROZEN_STATE verbatim whenever referenced."
@@ -810,7 +835,7 @@ Rewrite unit {unit.index} ({unit.title}) to fix every listed issue while preserv
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-{invariants_section}{frozen_section}
+{source_section}{invariants_section}{frozen_section}
 UNIT_OBLIGATIONS:
 {json.dumps(unit.obligations, ensure_ascii=False)}
 
@@ -883,7 +908,7 @@ revised prose
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-{invariants_section}{frozen_section}
+{source_section}{invariants_section}{frozen_section}
 FAILING_UNITS_JSON:
 {json.dumps(items, ensure_ascii=False)}
 """
@@ -1037,6 +1062,12 @@ def run_contractflow(
                 max_output_tokens=cfg.plan_max_output_tokens,
                 retry_cap_tokens=cfg.plan_retry_cap_tokens,
             )
+            if (
+                contract.state_watches
+                and cfg.preserve_source_prompt_max_words > 0
+                and word_count(prompt) <= cfg.preserve_source_prompt_max_words
+            ):
+                contract.source_prompt = prompt.strip()
         else:
             if total_units is None or unit_label is None:
                 raise ValueError("total_units and unit_label are required when use_contracts=False")
@@ -1763,6 +1794,7 @@ def contract_from_dict(data: dict[str, Any]) -> DocumentContract:
         units=units,
         compiler_mode=str(data.get("compiler_mode", "sparse_ir")),
         state_watches=state_watches,
+        source_prompt=str(data.get("source_prompt", "")),
     )
 
 

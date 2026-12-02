@@ -1051,16 +1051,23 @@ def test_contract_guided_frozen_state_table_end_to_end(tmp_path) -> None:
     assert all("Extra 7" not in entry for entry in frozen)
 
     # Window 1 draft did NOT have FROZEN_STATE; Window 2 draft, review, and repair ALL received FROZEN_STATE + ROLLING_STATE
+    # Compact stateful task preserves lossless SOURCE_REQUEST across drafting, extraction, review, and repair
+    assert "SOURCE_REQUEST" in llm.draft_prompts[0]
+    assert "Write a 4-section optimization chapter." in llm.draft_prompts[0]
+    assert "SOURCE_REQUEST" in llm.extract_calls[0]
     assert "FROZEN_STATE" not in llm.draft_prompts[0]
     assert "FROZEN_STATE" in llm.draft_prompts[1]
     assert "[Unit 2] Quadratic: a=2, b=40" in llm.draft_prompts[1]
     assert "ROLLING_STATE" in llm.draft_prompts[1]
-    assert any("FROZEN_STATE" in p and "c=2.5" in p for p in llm.review_prompts)
-    assert any("FROZEN_STATE" in p and "c=2.5" in p for p in llm.repair_prompts)
+    assert any("FROZEN_STATE" in p and "SOURCE_REQUEST" in p and "c=2.5" in p for p in llm.review_prompts)
+    assert any("FROZEN_STATE" in p and "SOURCE_REQUEST" in p and "c=2.5" in p for p in llm.repair_prompts)
+    assert FlowConfig().max_frozen_entries_per_unit == 16
+    assert FlowConfig().preserve_source_prompt_max_words == 1_200
 
     # Checkpoint persists frozen_state and resumes cleanly with zero calls
     saved = json.loads(ckpt.read_text(encoding="utf-8"))
     assert saved["frozen_state"] == frozen
+    assert saved["contract"]["source_prompt"] == "Write a 4-section optimization chapter."
     llm_resume = FrozenStateMockLLM()
     resumed = run_contractflow(
         "Write a 4-section optimization chapter.",
