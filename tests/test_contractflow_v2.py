@@ -833,7 +833,9 @@ def test_global_invariants_in_review_repair_and_open_ended_range() -> None:
     assert "Context-isolation rule:" in compile_prompt
     assert "roster of core named entities/components/subjects" in compile_prompt
     assert "Preserve exact technical specifications verbatim" in compile_prompt
-    assert "mid-document revision, state change, or policy update" in compile_prompt
+    assert "mid-document standing rule or absolute policy override" in compile_prompt
+    assert "one-time relative or arithmetic state change" in compile_prompt
+    assert "Do NOT add read-only downstream audit" in compile_prompt
     assert "foundational definitions, conventions, constraints" in compile_prompt
 
     # Open-ended suffix range (end=None) expands cleanly through total_units
