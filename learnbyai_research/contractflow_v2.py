@@ -114,7 +114,7 @@ class FlowConfig:
     length_retry_ratio: float = 0.7
     draft_temperature: float = 0.2
     rolling_state_chars: int = 800
-    max_frozen_entries_per_unit: int = 6
+    max_frozen_entries_per_unit: int = 8
     max_frozen_entry_chars: int = 240
     use_contracts: bool = True
     use_review_repair: bool = True
@@ -254,7 +254,7 @@ Return valid JSON only with this exact schema:
   "state_watches": [
     {{
       "unit_index": 2,
-      "track": "optional: ONLY if this unit authors new concrete parameters/examples/IDs or computes updated state that later units must reuse verbatim"
+      "track": "exact concrete author-chosen values, parameters, IDs, worked examples, or post-revision values established in this unit that later units must reuse verbatim"
     }}
   ]
 }}
@@ -266,8 +266,7 @@ Rules for accuracy:
 - Context-isolation rule: each unit is drafted in isolation and sees ONLY "global_brief", "global_invariants", and its own "obligations" (never other units' obligations or prose).
 - Therefore, whenever USER_REQUEST establishes foundational definitions, conventions, constraints, OR a roster of core named entities/components/subjects with their baseline attributes or parameters (in any early unit or globally), include the localized introduction rule if specified AND place those complete definitions, entity names, and baseline attributes verbatim in "global_invariants" so every downstream unit can reference them accurately.
 - When USER_REQUEST introduces a mid-document revision, state change, or policy update that takes effect from unit k onward (or across units k through m), encode it as a "range" rule ("start": k, "end": total_units or m)—never only "single"—and preserve both the updated values and any explicitly unchanged entities or scopes so downstream synthesis or summary units apply the exact post-update state.
-- Leave "state_watches" empty ([]) whenever units are independent or all concrete values are already fixed in USER_REQUEST.
-- Populate "state_watches" ONLY for the specific units (typically 1-6 key units) where the author chooses new concrete values/examples/identifiers or computes cumulative/relative state updates that downstream units must reuse or reconcile later; specify in "track" the exact quantities or facts to freeze from that unit's prose.
+- Cross-unit state tracking ("state_watches"): whenever USER_REQUEST asks a unit k to choose or construct concrete values, parameters, identifiers, or worked examples (such as picking numbers within ranges or naming a case/code/diagnostic), OR to apply a relative/conditional revision (such as halving, cutting by a percentage, doubling, or adding/subtracting) whose resulting values are referenced, audited, tabulated, or computed upon in later units, you MUST add {{"unit_index": k, "track": "..."}} to "state_watches" listing every exact variable, entity, ID, or post-update value to freeze from unit k. Leave "state_watches" empty ([]) ONLY when all units are independent and no later unit depends on values chosen or modified inside an earlier unit's prose.
 - Do NOT put outer section-heading or delimiter formatting syntax (such as Markdown `##`, `**...**`, or `---` separators) into "global_invariants" or "rules", because section framing is handled externally.
 - All unit indices are 1-based (1 through total_units).
 - Read starting baselines, numbering order, and inclusive bounds carefully.
@@ -276,7 +275,7 @@ Rules for accuracy:
 - Double-check that every integer field ("index", "start", "end", "step") matches the exact numbers in your "derivation" and "obligation".
 - If a rule spans positions separated by a constant stride (e.g., jumping by a fixed offset along a schedule or 2D grid), use scope "every" with exact "start", "end", and "step".
 - Keep each "obligation" concrete, faithful to USER_REQUEST, and free of invented details.
-- Preserve exact technical specifications verbatim inside "global_invariants" and "obligation"—including exact definitions, prohibited/excluded terms or symbols, notation or formula conventions, numeric constants, entity names and attributes, and exact required deliverable formats (such as Markdown tables with exact column headers and required entity rows). Never replace concrete constraints with vague summaries.
+- Preserve exact technical specifications verbatim inside "global_invariants" and "obligation"—including exact definitions, prohibited/excluded terms or symbols, notation or formula conventions, numeric constants, EVERY numeric interval/inequality/distinctness constraint and identifier format (such as "distinct", "[a, b]", "x < y", exact digit counts or code prefixes), entity names and attributes, and exact required deliverable formats (such as Markdown tables with exact column headers and required entity rows). Never drop bounds or replace concrete constraints with vague summaries.
 - Write "global_brief", "unit_label", "unit_titles", "global_invariants", and every "obligation" strictly in the same language as USER_REQUEST.
 - Preserve every proper noun, entity/project/organization/character name, and core premise from USER_REQUEST verbatim in "global_brief" (never drop or translate named entities).
 - When "total_units" is not explicitly fixed in USER_REQUEST, choose a natural number of chapters/sections proportional to the requested document length (roughly 500-1,200 words or CJK characters per unit).
@@ -738,7 +737,7 @@ UNITS_JSON:
 Check whether each unit clearly fulfills every listed obligation in its `obligations` field and does not contradict any applicable rule in GLOBAL_INVARIANTS (where a unit's listed obligation takes precedence for any explicitly updated scope).{frozen_clause}
 Treat each unit's `obligations` list as authoritative: verify whether the unit's text satisfies those obligations and respects applicable GLOBAL_INVARIANTS.
 Never question, recalculate, or reject an assigned obligation, and never ask to remove content that fulfills a listed obligation.
-Accept clear prose paraphrases, EXCEPT never treat prose discussion as a substitute for an explicitly required concrete deliverable: mark `"passed": false` if the unit omits a required Markdown table, drops required named entities/rows/columns, contradicts a defined formula/attribute/value, or leaves an explicitly required question unanswered.
+Accept clear prose paraphrases, EXCEPT never treat prose discussion as a substitute for an explicitly required concrete deliverable: mark `"passed": false` if the unit omits a required Markdown table, drops required named entities/rows/columns, violates an explicit numeric range, inequality, distinctness, or identifier-format constraint, contradicts a defined formula/attribute/value, or leaves an explicitly required question unanswered.
 Do not fail a unit for minor style preferences, harmless extra detail, or global invariants that do not apply to the unit's topic.
 
 Return valid JSON only:
@@ -1099,7 +1098,12 @@ def run_contractflow(
         # Without contracts: prompt-based full-window review (chunked self-refine ablation).
         if cfg.use_review_repair:
             review_targets = (
-                [u for u in window if u.obligations and u.index in unit_texts]
+                [
+                    u
+                    for u in window
+                    if (u.obligations or (cfg.use_state_memory and u.index in watches_by_unit))
+                    and u.index in unit_texts
+                ]
                 if cfg.use_contracts
                 else [u for u in window if u.index in unit_texts]
             )
