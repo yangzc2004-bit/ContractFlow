@@ -11,6 +11,7 @@ from scripts.run_statelong import (
     infer_section_spec,
     render_statelong_document,
     run_cfv2_statelong,
+    run_chunked_statelong,
     run_direct_statelong,
     select_items,
 )
@@ -68,12 +69,13 @@ def test_select_items_sharding_and_token_extraction(tmp_path: Path) -> None:
     assert extract_call_tokens({"prompt_tokens": 50, "completion_tokens": 25}) == (50, 25, 75)
 
 
-def test_run_direct_cfv2_and_export_predictions(tmp_path: Path) -> None:
+def test_run_direct_chunked_cfv2_and_export_predictions(tmp_path: Path) -> None:
     class _MockLLM:
         model = "mock-qwen-9b"
 
         def __init__(self) -> None:
             self._hist: list[dict] = []
+            self.prompts: list[str] = []
 
         def complete(
             self,
@@ -84,6 +86,7 @@ def test_run_direct_cfv2_and_export_predictions(tmp_path: Path) -> None:
             response_format: str | None = None,
             max_output_tokens: int | None = None,
         ) -> str:
+            self.prompts.append(prompt)
             self._hist.append(
                 {
                     "usage": {"prompt_tokens": 100, "completion_tokens": 60, "total_tokens": 160},
@@ -128,6 +131,20 @@ def test_run_direct_cfv2_and_export_predictions(tmp_path: Path) -> None:
     assert d_rec["truncated"] is False
     assert d_rec["metadata"]["token_summary"]["total_tokens"] == 160
 
+    chunked_llm = _MockLLM()
+    ch_rec = run_chunked_statelong(
+        item,
+        chunked_llm,
+        cfg=FlowConfig(batch_size=2),
+        checkpoint_path=tmp_path / "ckpt_chunked.json",
+    )
+    assert ch_rec["system"] == "chunked"
+    assert "## Section 1\n\n" in ch_rec["response"]
+    assert "## Section 2\n\n" in ch_rec["response"]
+    assert ch_rec["metadata"]["token_summary"]["total_tokens"] == 160
+    assert not any(p.startswith("CONTRACTFLOW_SPARSE_CONTRACT_JSON") for p in chunked_llm.prompts)
+    assert not any(p.startswith("CONTRACTFLOW_REVIEW_UNITS_JSON") for p in chunked_llm.prompts)
+
     cf_rec = run_cfv2_statelong(
         item,
         _MockLLM(),
@@ -140,18 +157,21 @@ def test_run_direct_cfv2_and_export_predictions(tmp_path: Path) -> None:
 
     # Export predictions JSONL
     run_dir = tmp_path / "run"
-    for sys_name, rec in [("direct", d_rec), ("cfv2", cf_rec)]:
+    for sys_name, rec in [("direct", d_rec), ("chunked", ch_rec), ("cfv2", cf_rec)]:
         gpath = run_dir / "generations" / sys_name / f"{item['id']}.json"
         gpath.parent.mkdir(parents=True, exist_ok=True)
         gpath.write_text(json.dumps(rec), encoding="utf-8")
 
-    export_predictions([item], run_dir, ["direct", "cfv2"])
+    export_predictions([item], run_dir, ["direct", "chunked", "cfv2"])
     cf_lines = (run_dir / "predictions" / "cfv2.jsonl").read_text(encoding="utf-8").splitlines()
-    assert len(cf_lines) == 1
+    ch_lines = (run_dir / "predictions" / "chunked.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(cf_lines) == 1 and len(ch_lines) == 1
     assert json.loads(cf_lines[0])["id"] == "SL-001-16K"
+    assert json.loads(ch_lines[0])["id"] == "SL-001-16K"
 
     args = build_parser().parse_args(
-        ["--prompts", "p.jsonl", "--run-dir", "out", "--systems", "direct", "cfv2", "--num-shards", "4", "--shard-index", "1"]
+        ["--prompts", "p.jsonl", "--run-dir", "out", "--systems", "direct", "chunked", "cfv2", "--num-shards", "4", "--shard-index", "1"]
     )
+    assert args.systems == ["direct", "chunked", "cfv2"]
     assert args.plan_max_output_tokens == 4096
     assert args.batch_size == 2

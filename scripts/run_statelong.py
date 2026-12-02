@@ -176,6 +176,56 @@ def run_direct_statelong(
     }
 
 
+def run_chunked_statelong(
+    item: dict[str, Any],
+    llm: ChatModel,
+    *,
+    cfg: FlowConfig,
+    checkpoint_path: Path | None = None,
+) -> dict[str, Any]:
+    total_sections, section_label = infer_section_spec(item)
+    min_words = int(item.get("min_words") or 720)
+    max_words = int(item.get("max_words") or 840)
+    chunked_cfg = FlowConfig(
+        batch_size=cfg.batch_size,
+        plan_max_output_tokens=cfg.plan_max_output_tokens,
+        plan_retry_cap_tokens=cfg.plan_retry_cap_tokens,
+        generation_max_output_tokens=cfg.generation_max_output_tokens,
+        review_max_output_tokens=cfg.review_max_output_tokens,
+        repair_max_output_tokens=cfg.repair_max_output_tokens,
+        max_singleton_retries=cfg.max_singleton_retries,
+        length_retry_ratio=cfg.length_retry_ratio,
+        draft_temperature=cfg.draft_temperature,
+        rolling_state_chars=cfg.rolling_state_chars,
+        use_contracts=False,
+        use_review_repair=False,
+    )
+    res = run_contractflow(
+        str(item["prompt"]),
+        llm,
+        config=chunked_cfg,
+        total_units=total_sections,
+        unit_label=section_label,
+        min_words=min_words,
+        max_words=max_words,
+        checkpoint_path=checkpoint_path,
+        renderer=render_statelong_document,
+    )
+    meta = dict(res["metadata"])
+    meta["token_summary"] = summarize_history_tokens(meta.get("completion_history", []))
+    return {
+        "id": item["id"],
+        "task_id": item.get("task_id", item["id"]),
+        "length_tier": item.get("length_tier"),
+        "genre": item.get("genre"),
+        "system": "chunked",
+        "response": res["final_text"],
+        "truncated": False,
+        "contract": res["contract"],
+        "metadata": meta,
+    }
+
+
 def run_cfv2_statelong(
     item: dict[str, Any],
     llm: ChatModel,
@@ -336,14 +386,14 @@ def export_predictions(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run Direct / ContractFlow v2 / StateLedger v2 on StateLong-Bench v2.0."
+        description="Run Direct / Chunked / ContractFlow v2 / StateLedger v2 on StateLong-Bench v2.0."
     )
     parser.add_argument("--prompts", required=True, help="Path to StateLong-Bench data/prompts-en.jsonl.")
     parser.add_argument("--run-dir", required=True, help="Output directory for generations, checkpoints, and predictions.")
     parser.add_argument(
         "--systems",
         nargs="+",
-        choices=["direct", "cfv2", "state_ledger"],
+        choices=["direct", "chunked", "cfv2", "state_ledger"],
         default=["direct", "cfv2"],
     )
     parser.add_argument("--tiers", nargs="+", choices=["16K", "32K"], default=None)
@@ -387,6 +437,25 @@ def generate_one(args: argparse.Namespace, item: dict[str, Any], system: str) ->
                 client,
                 max_output_tokens=max_tok,
                 temperature=args.draft_temperature,
+            )
+        elif system == "chunked":
+            cfg = FlowConfig(
+                batch_size=args.batch_size,
+                plan_max_output_tokens=args.plan_max_output_tokens,
+                plan_retry_cap_tokens=max(8_192, args.plan_max_output_tokens * 2),
+                generation_max_output_tokens=args.generation_max_output_tokens,
+                review_max_output_tokens=args.review_max_output_tokens,
+                repair_max_output_tokens=args.repair_max_output_tokens,
+                max_singleton_retries=args.max_singleton_retries,
+                draft_temperature=args.draft_temperature,
+                use_contracts=False,
+                use_review_repair=False,
+            )
+            rec = run_chunked_statelong(
+                item_with_bounds,
+                client,
+                cfg=cfg,
+                checkpoint_path=run_dir / "checkpoints" / system / f"{doc_id}.json",
             )
         elif system == "cfv2":
             cfg = FlowConfig(

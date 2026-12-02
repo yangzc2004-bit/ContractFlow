@@ -717,7 +717,7 @@ def test_multilingual_word_count_and_language_agnostic_prompts() -> None:
     window_prompt = build_window_draft_prompt(contract, contract.units, rolling_state="")
     assert "strictly in the same language as GLOBAL_BRIEF" in window_prompt
     assert "individual characters, not words or tokens, for non-space-delimited scripts" in window_prompt
-    assert "Treat GLOBAL_INVARIANTS as silent background guidelines" in window_prompt
+    assert "Follow every applicable rule in GLOBAL_INVARIANTS faithfully" in window_prompt
     assert "do NOT exceed 800" in window_prompt
     assert "boilerplate" in window_prompt
     assert "horizontal rules" in window_prompt
@@ -725,7 +725,7 @@ def test_multilingual_word_count_and_language_agnostic_prompts() -> None:
     single_prompt = build_singleton_draft_prompt(contract, contract.units[0], rolling_state="")
     assert "strictly in the same language as GLOBAL_BRIEF" in single_prompt
     assert "individual characters, not words or tokens, for non-space-delimited scripts" in single_prompt
-    assert "Treat GLOBAL_INVARIANTS as silent background guidelines" in single_prompt
+    assert "Follow every applicable rule in GLOBAL_INVARIANTS faithfully" in single_prompt
     assert "do NOT exceed 800" in single_prompt
     assert "horizontal rules" in single_prompt
 
@@ -737,6 +737,8 @@ def test_multilingual_word_count_and_language_agnostic_prompts() -> None:
     )
     assert "strictly in the same language as GLOBAL_BRIEF" in repair_contract
     assert "characters for non-space-delimited scripts" in repair_contract
+    assert "GLOBAL_INVARIANTS:" in repair_contract
+    assert "保持术语一致。" in repair_contract
 
     repair_raw = build_unit_repair_prompt(
         contract,
@@ -747,6 +749,7 @@ def test_multilingual_word_count_and_language_agnostic_prompts() -> None:
     )
     assert "strictly in the same language as USER_REQUEST" in repair_raw
     assert "characters for non-space-delimited scripts" in repair_raw
+    assert "GLOBAL_INVARIANTS:" not in repair_raw
 
 
 def test_draft_temperature_config_and_routing() -> None:
@@ -821,3 +824,75 @@ def test_draft_temperature_config_and_routing() -> None:
     assert temps["draft_singleton"] == 0.65
     assert temps["review"] == 0.0
     assert temps["repair"] == 0.1
+
+
+def test_global_invariants_in_review_repair_and_open_ended_range() -> None:
+    from learnbyai_research.contractflow_v2 import parse_sparse_contract_payload
+
+    compile_prompt = build_sparse_contract_prompt("Write a 6-section specification.")
+    assert "Preserve exact technical specifications verbatim" in compile_prompt
+    assert "mid-document revision, state change, or policy update" in compile_prompt
+    assert "foundational definitions, conventions, or constraints" in compile_prompt
+
+    # Open-ended suffix range (end=None) expands cleanly through total_units
+    parsed = parse_sparse_contract_payload(
+        {
+            "global_brief": "Six-section spec.",
+            "total_units": 6,
+            "unit_label": "Section",
+            "global_invariants": ["Use symbol eta for step size; exclude symbol alpha."],
+            "rules": [
+                {"scope": "range", "start": 4, "end": None, "obligation": "Apply revised limit 20ms for Tier-A only."}
+            ],
+        },
+        fallback_prompt="Spec",
+    )
+    assert parsed.units[2].obligations == []
+    assert parsed.units[3].obligations == ["Apply revised limit 20ms for Tier-A only."]
+    assert parsed.units[5].obligations == ["Apply revised limit 20ms for Tier-A only."]
+
+    # Direct expand_contract_rules also handles end=None on range
+    _, exp_obs = expand_contract_rules(
+        5, [ContractRule(scope="range", start=3, end=None, obligation="Suffix rule.")]
+    )
+    assert exp_obs[2] == []
+    assert exp_obs[3] == ["Suffix rule."]
+    assert exp_obs[5] == ["Suffix rule."]
+
+    # Review and both single/multi repair prompts include GLOBAL_INVARIANTS when non-empty
+    review_prompt = build_window_review_prompt(parsed, [parsed.units[3]], {4: "Section 4 body."})
+    assert "GLOBAL_INVARIANTS:" in review_prompt
+    assert "Use symbol eta for step size; exclude symbol alpha." in review_prompt
+    assert "takes precedence for any explicitly updated scope" in review_prompt
+
+    single_rep = build_unit_repair_prompt(
+        parsed,
+        [parsed.units[3]],
+        {4: "Section 4 body."},
+        {4: {"passed": False, "issues": ["used alpha"]}},
+    )
+    assert "GLOBAL_INVARIANTS:" in single_rep
+    assert "Use symbol eta for step size; exclude symbol alpha." in single_rep
+
+    multi_rep = build_unit_repair_prompt(
+        parsed,
+        [parsed.units[3], parsed.units[4]],
+        {4: "Body 4.", 5: "Body 5."},
+        {4: {"passed": False, "issues": ["i1"]}, 5: {"passed": False, "issues": ["i2"]}},
+    )
+    assert "GLOBAL_INVARIANTS:" in multi_rep
+    assert "Use symbol eta for step size; exclude symbol alpha." in multi_rep
+
+    # When global_invariants is empty, review/repair omit the GLOBAL_INVARIANTS header
+    empty_inv = DocumentContract(
+        global_brief="Brief.",
+        global_invariants=[],
+        unit_label="Section",
+        total_units=2,
+        rules=[],
+        units=[UnitContract(index=1, title="Section 1", min_words=10, max_words=20, obligations=["o1"])],
+    )
+    assert "GLOBAL_INVARIANTS:\n" not in build_window_review_prompt(empty_inv, empty_inv.units, {1: "text"})
+    assert "GLOBAL_INVARIANTS:\n" not in build_unit_repair_prompt(
+        empty_inv, empty_inv.units, {1: "text"}, {1: {"passed": False, "issues": ["x"]}}
+    )

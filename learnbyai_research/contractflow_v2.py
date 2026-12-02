@@ -160,8 +160,9 @@ def expand_contract_rules(
         targets: Iterable[int] = ()
         if rule.scope == "single" and rule.index is not None:
             targets = (rule.index,)
-        elif rule.scope == "range" and rule.start is not None and rule.end is not None:
-            lo, hi = (rule.start, rule.end) if rule.start <= rule.end else (rule.end, rule.start)
+        elif rule.scope == "range" and rule.start is not None:
+            raw_end = total_units if rule.end is None else rule.end
+            lo, hi = (rule.start, raw_end) if rule.start <= raw_end else (raw_end, rule.start)
             targets = range(max(1, lo), min(total_units, hi) + 1)
         elif rule.scope == "every" and rule.start is not None and rule.step is not None and rule.step > 0:
             stop = min(total_units, rule.end) if rule.end is not None else total_units
@@ -205,7 +206,7 @@ Return valid JSON only with this exact schema:
   "unit_label": "Chapter",
   "unit_titles": {{}},
   "global_invariants": [
-    "short rule that must hold across every unit"
+    "exact rule, definition, convention, or constraint that must hold across every unit"
   ],
   "rules": [
     {{
@@ -219,7 +220,7 @@ Return valid JSON only with this exact schema:
       "derivation": "optional short check",
       "start": 4,
       "end": 6,
-      "obligation": "exact concrete content required across this inclusive range"
+      "obligation": "exact concrete content or active rule required across this inclusive range (end=null means through total_units)"
     }},
     {{
       "scope": "every",
@@ -236,6 +237,8 @@ Rules for accuracy:
 - Use only four scopes: "all", "single", "range", or "every".
 - Extract EVERY explicit localized requirement stated in USER_REQUEST into "rules".
 - Put general style/consistency/domain rules into "global_invariants" (or scope "all"), NOT into localized rules, and do NOT duplicate them as full-document "range" or "every" rules.
+- If USER_REQUEST establishes foundational definitions, conventions, or constraints in an opening unit that govern the rest of the document, include the establishment requirement on that unit AND keep the governing rules in "global_invariants".
+- When USER_REQUEST introduces a mid-document revision, state change, or policy update that takes effect from unit k onward (or across units k through m), encode it as a "range" rule ("start": k, "end": total_units or m)—not just "single"—and preserve both what changes and any explicitly unchanged scope or exception.
 - Do NOT put outer section-heading or delimiter formatting syntax (such as Markdown `##`, `**...**`, or `---` separators) into "global_invariants" or "rules", because section framing is handled externally.
 - All unit indices are 1-based (1 through total_units).
 - Read starting baselines, numbering order, and inclusive bounds carefully.
@@ -244,6 +247,7 @@ Rules for accuracy:
 - Double-check that every integer field ("index", "start", "end", "step") matches the exact numbers in your "derivation" and "obligation".
 - If a rule spans positions separated by a constant stride (e.g., jumping by a fixed offset along a schedule or 2D grid), use scope "every" with exact "start", "end", and "step".
 - Keep each "obligation" concrete, faithful to USER_REQUEST, and free of invented details.
+- Preserve exact technical specifications verbatim inside "global_invariants" and "obligation"—including exact definitions, prohibited/excluded terms or symbols, notation or formula conventions, numeric constants, entity attributes, and exact required table/schema column names. Never replace concrete constraints with vague summaries.
 - Write "global_brief", "unit_label", "unit_titles", "global_invariants", and every "obligation" strictly in the same language as USER_REQUEST.
 - Preserve every proper noun, entity/project/organization/character name, and core premise from USER_REQUEST verbatim in "global_brief" (never drop or translate named entities).
 - When "total_units" is not explicitly fixed in USER_REQUEST, choose a natural number of chapters/sections proportional to the requested document length (roughly 500-1,200 words or CJK characters per unit).
@@ -314,7 +318,9 @@ def parse_sparse_contract_payload(
             elif scope_raw == "range":
                 start = _as_int(raw.get("start"))
                 end = _as_int(raw.get("end"))
-                if start is not None and end is not None:
+                if start is not None:
+                    if end is None:
+                        end = resolved_total
                     rules.append(
                         ContractRule(
                             scope="range",
@@ -476,7 +482,8 @@ REQUIREMENTS:
 - Write all prose strictly in the same language as GLOBAL_BRIEF.
 - Each unit must stay strictly within {min_w} to {max_w} words (or individual characters, not words or tokens, for non-space-delimited scripts such as CJK) of final reader-facing prose; do NOT exceed {max_w}.
 - Fulfill every listed obligation naturally in its assigned unit.
-- Treat GLOBAL_INVARIANTS as silent background guidelines; NEVER quote, echo, or recite invariant wording (such as disclaimers or rule statements) verbatim in the prose.
+- Follow every applicable rule in GLOBAL_INVARIANTS faithfully: state domain definitions, terminology, notation, and factual rules clearly whenever relevant, while never echoing meta-instructions or boilerplate disclaimers verbatim.
+- If a unit's obligation specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow the obligation for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.
 - Vary phrasing, structure, and concrete details across units; do not copy boilerplate sentences verbatim from previous units.
 - Do not include wrapper markdown headings, horizontal rules (`---` / `===`), or benchmark markers inside the prose.
 - Wrap each unit in exact tags, replacing {example_idx} with each requested index:
@@ -528,7 +535,8 @@ UNIT_OBLIGATIONS (must be clearly included):
 REQUIREMENTS:
 - Write strictly in the same language as GLOBAL_BRIEF.
 - Stay strictly within {unit.min_words} to {unit.max_words} words (or individual characters, not words or tokens, for non-space-delimited scripts such as CJK) of final reader-facing prose; do NOT exceed {unit.max_words}.
-- Treat GLOBAL_INVARIANTS as silent background guidelines; NEVER quote, echo, or recite invariant wording (such as disclaimers or rule statements) verbatim in the prose.
+- Follow every applicable rule in GLOBAL_INVARIANTS faithfully: state domain definitions, terminology, notation, and factual rules clearly whenever relevant, while never echoing meta-instructions or boilerplate disclaimers verbatim.
+- If UNIT_OBLIGATIONS specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow UNIT_OBLIGATIONS for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.
 - Vary phrasing and concrete details; do not copy boilerplate sentences verbatim from previous units.
 - Return ONLY the prose for unit {unit.index}. Do NOT add wrapper tags, headings, horizontal rules, or commentary.
 """
@@ -581,12 +589,19 @@ UNITS_JSON:
         }
         for unit in targets
     ]
+    invariants_section = (
+        "\nGLOBAL_INVARIANTS:\n"
+        + "\n".join(f"- {inv}" for inv in contract.global_invariants)
+        + "\n"
+        if contract.global_invariants
+        else ""
+    )
     return f"""CONTRACTFLOW_REVIEW_UNITS_JSON
 
-Check whether each unit clearly fulfills every listed obligation in its `obligations` field.
-Treat each unit's `obligations` list as authoritative: verify ONLY whether the unit's text satisfies those obligations.
+Check whether each unit clearly fulfills every listed obligation in its `obligations` field and does not contradict any applicable rule in GLOBAL_INVARIANTS (where a unit's listed obligation takes precedence for any explicitly updated scope).
+Treat each unit's `obligations` list as authoritative: verify whether the unit's text satisfies those obligations and respects applicable GLOBAL_INVARIANTS.
 Never question, recalculate, or reject an assigned obligation, and never ask to remove content that fulfills a listed obligation.
-Accept clear paraphrases. Do not fail a unit for minor style preferences or harmless extra detail.
+Accept clear paraphrases. Do not fail a unit for minor style preferences, harmless extra detail, or global invariants that do not apply to the unit's topic.
 
 Return valid JSON only:
 {{
@@ -597,7 +612,7 @@ Return valid JSON only:
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-
+{invariants_section}
 UNITS_JSON:
 {json.dumps(items, ensure_ascii=False)}
 """
@@ -611,6 +626,13 @@ def build_unit_repair_prompt(
     *,
     use_contracts: bool = True,
 ) -> str:
+    invariants_section = (
+        "\nGLOBAL_INVARIANTS:\n"
+        + "\n".join(f"- {inv}" for inv in contract.global_invariants)
+        + "\n"
+        if use_contracts and contract.global_invariants
+        else ""
+    )
     if len(targets) == 1:
         unit = targets[0]
         issue = issues.get(unit.index, {})
@@ -640,7 +662,7 @@ Rewrite unit {unit.index} ({unit.title}) to fix every listed issue while preserv
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-
+{invariants_section}
 UNIT_OBLIGATIONS:
 {json.dumps(unit.obligations, ensure_ascii=False)}
 
@@ -654,6 +676,7 @@ REQUIREMENTS:
 - Write strictly in the same language as GLOBAL_BRIEF.
 - Write {unit.min_words} to {unit.max_words} words (or characters for non-space-delimited scripts such as CJK) of final reader-facing prose.
 - Treat UNIT_OBLIGATIONS as authoritative: clearly satisfy every listed obligation and NEVER remove or omit any listed obligation even if DIAGNOSED_ISSUES questions it.
+- Respect every applicable rule in GLOBAL_INVARIANTS (with UNIT_OBLIGATIONS taking precedence for any explicitly updated scope).
 - Return ONLY the revised prose for unit {unit.index}. Do NOT add wrapper tags, headings, horizontal rules, or commentary.
 """
 
@@ -702,6 +725,7 @@ FAILING_UNITS_JSON:
 
 Rewrite ONLY units {indices} to resolve every listed issue and include every listed obligation.
 Treat each unit's `obligations` list as authoritative: clearly satisfy every listed obligation and NEVER remove or omit any listed obligation even if `issues` questions it.
+Respect every applicable rule in GLOBAL_INVARIANTS (with each unit's `obligations` taking precedence for any explicitly updated scope).
 Write strictly in the same language as GLOBAL_BRIEF. Each revised unit must contain {min_w} to {max_w} words (or characters for non-space-delimited scripts such as CJK) of reader-facing prose.
 
 Use exact tags:
@@ -711,7 +735,7 @@ revised prose
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-
+{invariants_section}
 FAILING_UNITS_JSON:
 {json.dumps(items, ensure_ascii=False)}
 """
