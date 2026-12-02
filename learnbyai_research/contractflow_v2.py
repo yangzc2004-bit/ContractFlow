@@ -64,6 +64,18 @@ class UnitContract:
 
 
 @dataclass
+class StateWatch:
+    unit_index: int
+    track: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "unit_index": self.unit_index,
+            "track": self.track,
+        }
+
+
+@dataclass
 class DocumentContract:
     global_brief: str
     global_invariants: list[str]
@@ -72,9 +84,10 @@ class DocumentContract:
     rules: list[ContractRule]
     units: list[UnitContract]
     compiler_mode: str = "sparse_ir"
+    state_watches: list[StateWatch] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "global_brief": self.global_brief,
             "global_invariants": list(self.global_invariants),
             "unit_label": self.unit_label,
@@ -83,6 +96,9 @@ class DocumentContract:
             "rules": [rule.to_dict() for rule in self.rules],
             "units": [unit.to_dict() for unit in self.units],
         }
+        if self.state_watches:
+            payload["state_watches"] = [watch.to_dict() for watch in self.state_watches]
+        return payload
 
 
 @dataclass
@@ -93,12 +109,16 @@ class FlowConfig:
     generation_max_output_tokens: int = 6_144
     review_max_output_tokens: int = 4_096
     repair_max_output_tokens: int = 4_096
+    state_extract_max_output_tokens: int = 1_024
     max_singleton_retries: int = 2
     length_retry_ratio: float = 0.7
     draft_temperature: float = 0.2
     rolling_state_chars: int = 800
+    max_frozen_entries_per_unit: int = 6
+    max_frozen_entry_chars: int = 240
     use_contracts: bool = True
     use_review_repair: bool = True
+    use_state_memory: bool = True
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.length_retry_ratio <= 1.0:
@@ -230,6 +250,12 @@ Return valid JSON only with this exact schema:
       "end": null,
       "obligation": "exact concrete content required at every step from start through end (null means through total_units)"
     }}
+  ],
+  "state_watches": [
+    {{
+      "unit_index": 2,
+      "track": "optional: ONLY if this unit authors new concrete parameters/examples/IDs or computes updated state that later units must reuse verbatim"
+    }}
   ]
 }}
 
@@ -240,6 +266,8 @@ Rules for accuracy:
 - Context-isolation rule: each unit is drafted in isolation and sees ONLY "global_brief", "global_invariants", and its own "obligations" (never other units' obligations or prose).
 - Therefore, whenever USER_REQUEST establishes foundational definitions, conventions, constraints, OR a roster of core named entities/components/subjects with their baseline attributes or parameters (in any early unit or globally), include the localized introduction rule if specified AND place those complete definitions, entity names, and baseline attributes verbatim in "global_invariants" so every downstream unit can reference them accurately.
 - When USER_REQUEST introduces a mid-document revision, state change, or policy update that takes effect from unit k onward (or across units k through m), encode it as a "range" rule ("start": k, "end": total_units or m)—never only "single"—and preserve both the updated values and any explicitly unchanged entities or scopes so downstream synthesis or summary units apply the exact post-update state.
+- Leave "state_watches" empty ([]) whenever units are independent or all concrete values are already fixed in USER_REQUEST.
+- Populate "state_watches" ONLY for the specific units (typically 1-6 key units) where the author chooses new concrete values/examples/identifiers or computes cumulative/relative state updates that downstream units must reuse or reconcile later; specify in "track" the exact quantities or facts to freeze from that unit's prose.
 - Do NOT put outer section-heading or delimiter formatting syntax (such as Markdown `##`, `**...**`, or `---` separators) into "global_invariants" or "rules", because section framing is handled externally.
 - All unit indices are 1-based (1 through total_units).
 - Read starting baselines, numbering order, and inclusive bounds carefully.
@@ -347,6 +375,29 @@ def parse_sparse_contract_payload(
                         )
                     )
 
+    watches_by_unit: dict[int, list[str]] = {}
+    raw_watches = payload.get("state_watches", [])
+    if isinstance(raw_watches, list):
+        for raw in raw_watches:
+            if not isinstance(raw, dict):
+                continue
+            u_idx = _as_int(raw.get("unit_index"))
+            if u_idx is None:
+                u_idx = _as_int(raw.get("index"))
+            track_raw = raw.get("track") or raw.get("fields") or raw.get("description") or raw.get("extract") or ""
+            if isinstance(track_raw, list):
+                track = "; ".join(re.sub(r"\s+", " ", str(x)).strip() for x in track_raw if str(x).strip())
+            else:
+                track = re.sub(r"\s+", " ", str(track_raw)).strip()
+            if u_idx is not None and 1 <= u_idx <= resolved_total and track:
+                bucket = watches_by_unit.setdefault(u_idx, [])
+                if track not in bucket:
+                    bucket.append(track)
+    state_watches = [
+        StateWatch(unit_index=idx, track="; ".join(tracks))
+        for idx, tracks in sorted(watches_by_unit.items())
+    ]
+
     expanded_invariants, unit_obligations = expand_contract_rules(resolved_total, rules)
     for inv in expanded_invariants:
         if inv not in invariants:
@@ -370,6 +421,7 @@ def parse_sparse_contract_payload(
         rules=rules,
         units=units,
         compiler_mode="sparse_ir",
+        state_watches=state_watches,
     )
 
 
@@ -435,16 +487,79 @@ def build_unconstrained_contract(
 # Context-Isolated Drafting, Generic 3-Level + Tag-Free Singleton Parsing
 # ---------------------------------------------------------------------------
 
+def _format_frozen_state_section(frozen_state: list[str] | None) -> str:
+    if not frozen_state:
+        return ""
+    lines = "\n".join(f"- {entry}" for entry in frozen_state if str(entry).strip())
+    if not lines:
+        return ""
+    return (
+        "\nFROZEN_STATE (exact facts/values established in earlier units — reuse verbatim, "
+        "never contradict or re-invent; later [Unit k] entries supersede earlier values only for the explicitly updated scope):\n"
+        f"{lines}\n"
+    )
+
+
+def build_state_extract_prompt(
+    contract: DocumentContract,
+    unit: UnitContract,
+    unit_text: str,
+    track: str,
+    *,
+    existing_frozen_state: list[str] | None = None,
+    max_entries: int = 6,
+) -> str:
+    prior_section = (
+        "\nEXISTING_FROZEN_STATE (already recorded from earlier units — do NOT repeat unchanged entries):\n"
+        + "\n".join(f"- {entry}" for entry in existing_frozen_state)
+        + "\n"
+        if existing_frozen_state
+        else ""
+    )
+    return f"""CONTRACTFLOW_FREEZE_STATE_JSON
+
+Extract ONLY the concise, exact factual values or updated states newly established in UNIT_TEXT for the items requested in FIELDS_TO_FREEZE.
+Do NOT summarize narrative prose and do NOT repeat unchanged items from EXISTING_FROZEN_STATE.
+
+Return valid JSON only:
+{{
+  "entries": [
+    "short self-contained key = exact value line"
+  ]
+}}
+
+Rules:
+- Return at most {max_entries} short, single-line entries.
+- Preserve every number, symbol, formula, identifier, entity name, and updated parameter verbatim as written in UNIT_TEXT.
+- If UNIT_TEXT applies a relative or conditional update to values in EXISTING_FROZEN_STATE, record the exact post-update values for the affected entities (and note unaffected entities only if explicitly audited).
+- Write entries in the same language as GLOBAL_BRIEF.
+
+GLOBAL_BRIEF:
+{contract.global_brief}
+{prior_section}
+FIELDS_TO_FREEZE (from Unit {unit.index} - {unit.title}):
+{track}
+
+UNIT_TEXT:
+{unit_text}
+"""
+
+
 def build_window_draft_prompt(
     contract: DocumentContract,
     window: list[UnitContract],
     rolling_state: str,
     *,
     use_contracts: bool = True,
+    frozen_state: list[str] | None = None,
 ) -> str:
     if len(window) == 1:
         return build_singleton_draft_prompt(
-            contract, window[0], rolling_state, use_contracts=use_contracts
+            contract,
+            window[0],
+            rolling_state,
+            use_contracts=use_contracts,
+            frozen_state=frozen_state,
         )
 
     indices = [unit.index for unit in window]
@@ -454,6 +569,12 @@ def build_window_draft_prompt(
         "\n".join(f"- {inv}" for inv in contract.global_invariants)
         if use_contracts and contract.global_invariants
         else "- Keep content concrete, coherent, and varied."
+    )
+    frozen_section = _format_frozen_state_section(frozen_state) if use_contracts else ""
+    frozen_req = (
+        "\n- Reuse exact numbers, identifiers, and established values from FROZEN_STATE verbatim whenever referenced; never contradict or re-invent them."
+        if frozen_section
+        else ""
     )
     unit_specs = [
         {
@@ -474,7 +595,7 @@ GLOBAL_BRIEF:
 
 GLOBAL_INVARIANTS:
 {invariants_block}
-
+{frozen_section}
 ROLLING_STATE (recent context for continuity):
 {rolling_state or "(start of document)"}
 
@@ -484,7 +605,7 @@ REQUIREMENTS:
 - Each unit must stay strictly within {min_w} to {max_w} words (or individual characters, not words or tokens, for non-space-delimited scripts such as CJK) of final reader-facing prose; do NOT exceed {max_w}.
 - Fulfill every listed obligation naturally in its assigned unit; when an obligation specifies a concrete deliverable (such as an actual Markdown table, exact named entities/rows/columns, exact formula/values, or explicit answers), produce that exact deliverable rather than merely discussing it in prose.
 - Follow every applicable rule in GLOBAL_INVARIANTS faithfully: state domain definitions, terminology, notation, and factual rules clearly whenever relevant, while never echoing meta-instructions or boilerplate disclaimers verbatim.
-- If a unit's obligation specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow the obligation for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.
+- If a unit's obligation specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow the obligation for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.{frozen_req}
 - Vary phrasing, structure, and concrete details across units; do not copy boilerplate sentences verbatim from previous units.
 - Do not include wrapper markdown headings, horizontal rules (`---` / `===`), or benchmark markers inside the prose.
 - Wrap each unit in exact tags, replacing {example_idx} with each requested index:
@@ -505,11 +626,18 @@ def build_singleton_draft_prompt(
     *,
     use_contracts: bool = True,
     shortfall_note: str = "",
+    frozen_state: list[str] | None = None,
 ) -> str:
     invariants_block = (
         "\n".join(f"- {inv}" for inv in contract.global_invariants)
         if use_contracts and contract.global_invariants
         else "- Keep content concrete, coherent, and varied."
+    )
+    frozen_section = _format_frozen_state_section(frozen_state) if use_contracts else ""
+    frozen_req = (
+        "\n- Reuse exact numbers, identifiers, and established values from FROZEN_STATE verbatim whenever referenced; never contradict or re-invent them."
+        if frozen_section
+        else ""
     )
     obligations_block = (
         "\n".join(f"- {item}" for item in unit.obligations)
@@ -526,7 +654,7 @@ GLOBAL_BRIEF:
 
 GLOBAL_INVARIANTS:
 {invariants_block}
-
+{frozen_section}
 ROLLING_STATE (recent context for continuity):
 {rolling_state or "(start of document)"}
 
@@ -538,7 +666,7 @@ REQUIREMENTS:
 - Stay strictly within {unit.min_words} to {unit.max_words} words (or individual characters, not words or tokens, for non-space-delimited scripts such as CJK) of final reader-facing prose; do NOT exceed {unit.max_words}.
 - Fulfill every listed obligation; when an obligation specifies a concrete deliverable (such as an actual Markdown table, exact named entities/rows/columns, exact formula/values, or explicit answers), produce that exact deliverable rather than merely discussing it in prose.
 - Follow every applicable rule in GLOBAL_INVARIANTS faithfully: state domain definitions, terminology, notation, and factual rules clearly whenever relevant, while never echoing meta-instructions or boilerplate disclaimers verbatim.
-- If UNIT_OBLIGATIONS specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow UNIT_OBLIGATIONS for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.
+- If UNIT_OBLIGATIONS specifies an update or scoped exception to a rule in GLOBAL_INVARIANTS, follow UNIT_OBLIGATIONS for the updated scope while keeping all unaffected GLOBAL_INVARIANTS intact.{frozen_req}
 - Vary phrasing and concrete details; do not copy boilerplate sentences verbatim from previous units.
 - Return ONLY the prose for unit {unit.index}. Do NOT add wrapper tags, headings, horizontal rules, or commentary.
 """
@@ -550,6 +678,7 @@ def build_window_review_prompt(
     unit_texts: dict[int, str],
     *,
     use_contracts: bool = True,
+    frozen_state: list[str] | None = None,
 ) -> str:
     if not use_contracts:
         items = [
@@ -598,9 +727,15 @@ UNITS_JSON:
         if contract.global_invariants
         else ""
     )
+    frozen_section = _format_frozen_state_section(frozen_state)
+    frozen_clause = (
+        " Also verify that any referenced values, identifiers, or updated parameters match FROZEN_STATE verbatim (where later [Unit k] entries supersede earlier ones only for the explicitly updated scope)."
+        if frozen_section
+        else ""
+    )
     return f"""CONTRACTFLOW_REVIEW_UNITS_JSON
 
-Check whether each unit clearly fulfills every listed obligation in its `obligations` field and does not contradict any applicable rule in GLOBAL_INVARIANTS (where a unit's listed obligation takes precedence for any explicitly updated scope).
+Check whether each unit clearly fulfills every listed obligation in its `obligations` field and does not contradict any applicable rule in GLOBAL_INVARIANTS (where a unit's listed obligation takes precedence for any explicitly updated scope).{frozen_clause}
 Treat each unit's `obligations` list as authoritative: verify whether the unit's text satisfies those obligations and respects applicable GLOBAL_INVARIANTS.
 Never question, recalculate, or reject an assigned obligation, and never ask to remove content that fulfills a listed obligation.
 Accept clear prose paraphrases, EXCEPT never treat prose discussion as a substitute for an explicitly required concrete deliverable: mark `"passed": false` if the unit omits a required Markdown table, drops required named entities/rows/columns, contradicts a defined formula/attribute/value, or leaves an explicitly required question unanswered.
@@ -615,7 +750,7 @@ Return valid JSON only:
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-{invariants_section}
+{invariants_section}{frozen_section}
 UNITS_JSON:
 {json.dumps(items, ensure_ascii=False)}
 """
@@ -628,12 +763,19 @@ def build_unit_repair_prompt(
     issues: dict[int, dict[str, Any]],
     *,
     use_contracts: bool = True,
+    frozen_state: list[str] | None = None,
 ) -> str:
     invariants_section = (
         "\nGLOBAL_INVARIANTS:\n"
         + "\n".join(f"- {inv}" for inv in contract.global_invariants)
         + "\n"
         if use_contracts and contract.global_invariants
+        else ""
+    )
+    frozen_section = _format_frozen_state_section(frozen_state) if use_contracts else ""
+    frozen_req = (
+        "\n- Reuse exact values, identifiers, and active parameters from FROZEN_STATE verbatim whenever referenced."
+        if frozen_section
         else ""
     )
     if len(targets) == 1:
@@ -665,7 +807,7 @@ Rewrite unit {unit.index} ({unit.title}) to fix every listed issue while preserv
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-{invariants_section}
+{invariants_section}{frozen_section}
 UNIT_OBLIGATIONS:
 {json.dumps(unit.obligations, ensure_ascii=False)}
 
@@ -679,7 +821,7 @@ REQUIREMENTS:
 - Write strictly in the same language as GLOBAL_BRIEF.
 - Write {unit.min_words} to {unit.max_words} words (or characters for non-space-delimited scripts such as CJK) of final reader-facing prose.
 - Treat UNIT_OBLIGATIONS as authoritative: clearly satisfy every listed obligation and NEVER remove or omit any listed obligation even if DIAGNOSED_ISSUES questions it.
-- Respect every applicable rule in GLOBAL_INVARIANTS (with UNIT_OBLIGATIONS taking precedence for any explicitly updated scope).
+- Respect every applicable rule in GLOBAL_INVARIANTS (with UNIT_OBLIGATIONS taking precedence for any explicitly updated scope).{frozen_req}
 - Return ONLY the revised prose for unit {unit.index}. Do NOT add wrapper tags, headings, horizontal rules, or commentary.
 """
 
@@ -728,7 +870,7 @@ FAILING_UNITS_JSON:
 
 Rewrite ONLY units {indices} to resolve every listed issue and include every listed obligation.
 Treat each unit's `obligations` list as authoritative: clearly satisfy every listed obligation and NEVER remove or omit any listed obligation even if `issues` questions it.
-Respect every applicable rule in GLOBAL_INVARIANTS (with each unit's `obligations` taking precedence for any explicitly updated scope).
+Respect every applicable rule in GLOBAL_INVARIANTS (with each unit's `obligations` taking precedence for any explicitly updated scope).{frozen_req}
 Write strictly in the same language as GLOBAL_BRIEF. Each revised unit must contain {min_w} to {max_w} words (or characters for non-space-delimited scripts such as CJK) of reader-facing prose.
 
 Use exact tags:
@@ -738,7 +880,7 @@ revised prose
 
 GLOBAL_BRIEF:
 {contract.global_brief}
-{invariants_section}
+{invariants_section}{frozen_section}
 FAILING_UNITS_JSON:
 {json.dumps(items, ensure_ascii=False)}
 """
@@ -876,6 +1018,8 @@ def run_contractflow(
         window_records = list(checkpoint.get("window_records", []))
         review_records = list(checkpoint.get("review_records", []))
         repair_records = list(checkpoint.get("repair_records", []))
+        frozen_state = [str(x) for x in checkpoint.get("frozen_state", []) if str(x).strip()]
+        state_extract_records = list(checkpoint.get("state_extract_records", []))
     else:
         if precompiled_contract is not None:
             contract = precompiled_contract
@@ -905,6 +1049,8 @@ def run_contractflow(
         window_records = []
         review_records = []
         repair_records = []
+        frozen_state = []
+        state_extract_records = []
         _write_v2_checkpoint(
             checkpoint_path,
             prompt_hash=prompt_hash,
@@ -914,9 +1060,12 @@ def run_contractflow(
             window_records=window_records,
             review_records=review_records,
             repair_records=repair_records,
+            frozen_state=frozen_state,
+            state_extract_records=state_extract_records,
             stage="compiled",
         )
 
+    watches_by_unit = {watch.unit_index: watch.track for watch in contract.state_watches}
     unit_max_words = max((unit.max_words for unit in contract.units), default=max_words)
     eff_batch = effective_batch_size(
         cfg.batch_size, unit_max_words, cfg.generation_max_output_tokens
@@ -935,6 +1084,7 @@ def run_contractflow(
             unit_texts=unit_texts,
             rolling_state=rolling_state,
             cfg=cfg,
+            frozen_state=frozen_state,
         )
         window_records.append(
             {
@@ -961,6 +1111,7 @@ def run_contractflow(
                     reviewer,
                     review_cap_tokens=cfg.review_max_output_tokens,
                     use_contracts=cfg.use_contracts,
+                    frozen_state=frozen_state,
                 )
                 failing: list[UnitContract] = []
                 failing_issues: dict[int, dict[str, Any]] = {}
@@ -993,8 +1144,30 @@ def run_contractflow(
                         failing_issues,
                         repairer,
                         cfg=cfg,
+                        frozen_state=frozen_state,
                     )
                     repair_records.extend(repairs)
+
+        # Contract-guided append-only frozen state extraction (only on declared watch units,
+        # after final repair so extracted values are authoritative and never re-summarized).
+        if cfg.use_contracts and cfg.use_state_memory and watches_by_unit:
+            for unit in window:
+                track = watches_by_unit.get(unit.index)
+                if not track or unit.index not in unit_texts:
+                    continue
+                new_entries, extract_rec = _extract_frozen_state_entries(
+                    contract,
+                    unit,
+                    unit_texts[unit.index],
+                    track,
+                    llm,
+                    existing_frozen_state=frozen_state,
+                    cfg=cfg,
+                )
+                for entry in new_entries:
+                    if entry not in frozen_state:
+                        frozen_state.append(entry)
+                state_extract_records.append(extract_rec)
 
         completed_windows.add(window_idx)
         _write_v2_checkpoint(
@@ -1006,6 +1179,8 @@ def run_contractflow(
             window_records=window_records,
             review_records=review_records,
             repair_records=repair_records,
+            frozen_state=frozen_state,
+            state_extract_records=state_extract_records,
             stage=f"window_{window_idx + 1}_of_{len(windows)}",
         )
 
@@ -1042,9 +1217,13 @@ def run_contractflow(
             "length_retry_ratio": cfg.length_retry_ratio,
             "use_contracts": cfg.use_contracts,
             "use_review_repair": cfg.use_review_repair,
+            "use_state_memory": cfg.use_state_memory,
             "compiler_mode": contract.compiler_mode,
             "rule_count": len(contract.rules),
+            "state_watch_count": len(contract.state_watches),
             "constrained_unit_count": sum(bool(u.obligations) for u in contract.units),
+            "frozen_state": list(frozen_state),
+            "state_extract_records": state_extract_records,
             "window_records": window_records,
             "review_results": review_records,
             "repair_records": repair_records,
@@ -1055,6 +1234,69 @@ def run_contractflow(
     }
 
 
+def _extract_frozen_state_entries(
+    contract: DocumentContract,
+    unit: UnitContract,
+    unit_text: str,
+    track: str,
+    llm: ChatModel,
+    *,
+    existing_frozen_state: list[str],
+    cfg: FlowConfig,
+) -> tuple[list[str], dict[str, Any]]:
+    prompt = build_state_extract_prompt(
+        contract,
+        unit,
+        unit_text,
+        track,
+        existing_frozen_state=existing_frozen_state,
+        max_entries=cfg.max_frozen_entries_per_unit,
+    )
+    prefix = f"[Unit {unit.index}] "
+    prefix_re = re.compile(rf"^\[?Unit\s+{unit.index}\]?[:\-\s]*", flags=re.IGNORECASE)
+    try:
+        payload = _complete_json_resilient(
+            llm,
+            prompt,
+            system="You extract concise exact factual state values from a document unit. Return valid JSON only.",
+            temperature=0.0,
+            max_output_tokens=cfg.state_extract_max_output_tokens,
+            retry_cap_tokens=max(2_048, cfg.state_extract_max_output_tokens * 2),
+        )
+        raw_entries = payload.get("entries", [])
+        cleaned: list[str] = []
+        if isinstance(raw_entries, list):
+            for item in raw_entries:
+                line = re.sub(r"\s+", " ", str(item)).strip()
+                if not line:
+                    continue
+                line = prefix_re.sub("", line).strip()
+                if not line:
+                    continue
+                if len(line) > cfg.max_frozen_entry_chars:
+                    line = line[: cfg.max_frozen_entry_chars].rstrip()
+                formatted = f"{prefix}{line}"
+                if formatted not in cleaned:
+                    cleaned.append(formatted)
+                if len(cleaned) >= cfg.max_frozen_entries_per_unit:
+                    break
+        return cleaned, {
+            "index": unit.index,
+            "track": track,
+            "extracted_count": len(cleaned),
+            "entries": cleaned,
+            "status": "ok",
+        }
+    except ValueError as err:
+        return [], {
+            "index": unit.index,
+            "track": track,
+            "extracted_count": 0,
+            "entries": [],
+            "status": f"parse_error: {err}",
+        }
+
+
 def _draft_window(
     contract: DocumentContract,
     window: list[UnitContract],
@@ -1063,6 +1305,7 @@ def _draft_window(
     unit_texts: dict[int, str],
     rolling_state: str,
     cfg: FlowConfig,
+    frozen_state: list[str] | None = None,
 ) -> dict[str, Any]:
     pending: list[list[UnitContract]] = [
         [unit for unit in window if unit.index not in unit_texts]
@@ -1093,6 +1336,7 @@ def _draft_window(
                 local_state,
                 use_contracts=cfg.use_contracts,
                 shortfall_note=shortfall,
+                frozen_state=frozen_state,
             )
             raw = llm.complete(
                 prompt,
@@ -1108,6 +1352,7 @@ def _draft_window(
                 batch,
                 local_state,
                 use_contracts=cfg.use_contracts,
+                frozen_state=frozen_state,
             )
             raw = llm.complete(
                 prompt,
@@ -1159,6 +1404,7 @@ def _review_units_resilient(
     *,
     review_cap_tokens: int,
     use_contracts: bool = True,
+    frozen_state: list[str] | None = None,
 ) -> dict[int, dict[str, Any]]:
     budget = review_token_budget(len(targets), review_cap_tokens)
     system_msg = (
@@ -1170,7 +1416,11 @@ def _review_units_resilient(
         payload = _complete_json_resilient(
             llm,
             build_window_review_prompt(
-                contract, targets, unit_texts, use_contracts=use_contracts
+                contract,
+                targets,
+                unit_texts,
+                use_contracts=use_contracts,
+                frozen_state=frozen_state,
             ),
             system=system_msg,
             temperature=0.0,
@@ -1188,6 +1438,7 @@ def _review_units_resilient(
                 llm,
                 review_cap_tokens=review_cap_tokens,
                 use_contracts=use_contracts,
+                frozen_state=frozen_state,
             )
             right = _review_units_resilient(
                 contract,
@@ -1196,6 +1447,7 @@ def _review_units_resilient(
                 llm,
                 review_cap_tokens=review_cap_tokens,
                 use_contracts=use_contracts,
+                frozen_state=frozen_state,
             )
             return {**left, **right}
         unit = targets[0]
@@ -1216,6 +1468,7 @@ def _repair_units_monotonic(
     llm: ChatModel,
     *,
     cfg: FlowConfig,
+    frozen_state: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     repair_chunk_size = max(1, cfg.batch_size // 2)
@@ -1226,7 +1479,12 @@ def _repair_units_monotonic(
         max_w = max(u.max_words for u in batch)
         budget = repair_token_budget(len(batch), max_w, cfg.repair_max_output_tokens)
         prompt = build_unit_repair_prompt(
-            contract, batch, unit_texts, issues, use_contracts=cfg.use_contracts
+            contract,
+            batch,
+            unit_texts,
+            issues,
+            use_contracts=cfg.use_contracts,
+            frozen_state=frozen_state,
         )
         system_msg = (
             "Return only revised clean prose for the requested unit."
@@ -1480,6 +1738,14 @@ def contract_from_dict(data: dict[str, Any]) -> DocumentContract:
         for item in data.get("units", [])
         if isinstance(item, dict)
     ]
+    state_watches = [
+        StateWatch(
+            unit_index=int(item["unit_index"]),
+            track=str(item.get("track", "")),
+        )
+        for item in data.get("state_watches", [])
+        if isinstance(item, dict) and item.get("unit_index") is not None and str(item.get("track", "")).strip()
+    ]
     return DocumentContract(
         global_brief=str(data.get("global_brief", "")),
         global_invariants=[str(x) for x in data.get("global_invariants", [])],
@@ -1488,6 +1754,7 @@ def contract_from_dict(data: dict[str, Any]) -> DocumentContract:
         rules=rules,
         units=units,
         compiler_mode=str(data.get("compiler_mode", "sparse_ir")),
+        state_watches=state_watches,
     )
 
 
@@ -1518,6 +1785,8 @@ def _write_v2_checkpoint(
     window_records: list[dict[str, Any]],
     review_records: list[dict[str, Any]],
     repair_records: list[dict[str, Any]],
+    frozen_state: list[str] | None = None,
+    state_extract_records: list[dict[str, Any]] | None = None,
     stage: str,
 ) -> None:
     if path is None:
@@ -1534,5 +1803,7 @@ def _write_v2_checkpoint(
             "window_records": window_records,
             "review_records": review_records,
             "repair_records": repair_records,
+            "frozen_state": list(frozen_state or []),
+            "state_extract_records": list(state_extract_records or []),
         },
     )

@@ -386,14 +386,14 @@ def export_predictions(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run Direct / Chunked / ContractFlow v2 / StateLedger v2 on StateLong-Bench v2.0."
+        description="Run Direct / Chunked / ContractFlow v2 (with or without frozen state) / StateLedger v2 on StateLong-Bench."
     )
-    parser.add_argument("--prompts", required=True, help="Path to StateLong-Bench data/prompts-en.jsonl.")
+    parser.add_argument("--prompts", required=True, help="Path to StateLong-Bench prompts-en.jsonl.")
     parser.add_argument("--run-dir", required=True, help="Output directory for generations, checkpoints, and predictions.")
     parser.add_argument(
         "--systems",
         nargs="+",
-        choices=["direct", "chunked", "cfv2", "state_ledger"],
+        choices=["direct", "chunked", "cfv2_no_state", "cfv2", "state_ledger"],
         default=["direct", "cfv2"],
     )
     parser.add_argument("--tiers", nargs="+", choices=["16K", "32K"], default=None)
@@ -450,6 +450,7 @@ def generate_one(args: argparse.Namespace, item: dict[str, Any], system: str) ->
                 draft_temperature=args.draft_temperature,
                 use_contracts=False,
                 use_review_repair=False,
+                use_state_memory=False,
             )
             rec = run_chunked_statelong(
                 item_with_bounds,
@@ -457,7 +458,7 @@ def generate_one(args: argparse.Namespace, item: dict[str, Any], system: str) ->
                 cfg=cfg,
                 checkpoint_path=run_dir / "checkpoints" / system / f"{doc_id}.json",
             )
-        elif system == "cfv2":
+        elif system in {"cfv2", "cfv2_no_state"}:
             cfg = FlowConfig(
                 batch_size=args.batch_size,
                 plan_max_output_tokens=args.plan_max_output_tokens,
@@ -469,6 +470,7 @@ def generate_one(args: argparse.Namespace, item: dict[str, Any], system: str) ->
                 draft_temperature=args.draft_temperature,
                 use_contracts=True,
                 use_review_repair=True,
+                use_state_memory=(system == "cfv2"),
             )
             rec = run_cfv2_statelong(
                 item_with_bounds,
@@ -476,6 +478,7 @@ def generate_one(args: argparse.Namespace, item: dict[str, Any], system: str) ->
                 cfg=cfg,
                 checkpoint_path=run_dir / "checkpoints" / system / f"{doc_id}.json",
             )
+            rec["system"] = system
         else:
             cfg = StatefulFlowConfig(
                 batch_size=args.batch_size,

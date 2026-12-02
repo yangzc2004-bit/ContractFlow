@@ -170,8 +170,8 @@ def test_run_direct_chunked_cfv2_and_export_predictions(tmp_path: Path) -> None:
     assert json.loads(ch_lines[0])["id"] == "SL-001-16K"
 
     args = build_parser().parse_args(
-        ["--prompts", "p.jsonl", "--run-dir", "out", "--systems", "direct", "chunked", "cfv2", "--num-shards", "4", "--shard-index", "1"]
+        ["--prompts", "p.jsonl", "--run-dir", "out", "--systems", "direct", "chunked", "cfv2_no_state", "cfv2", "--num-shards", "4", "--shard-index", "1"]
     )
-    assert args.systems == ["direct", "chunked", "cfv2"]
+    assert args.systems == ["direct", "chunked", "cfv2_no_state", "cfv2"]
     assert args.plan_max_output_tokens == 4096
     assert args.batch_size == 2

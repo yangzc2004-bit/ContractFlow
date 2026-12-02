@@ -899,3 +899,190 @@ def test_global_invariants_in_review_repair_and_open_ended_range() -> None:
     assert "GLOBAL_INVARIANTS:\n" not in build_unit_repair_prompt(
         empty_inv, empty_inv.units, {1: "text"}, {1: {"passed": False, "issues": ["x"]}}
     )
+
+
+def test_contract_guided_frozen_state_table_end_to_end(tmp_path) -> None:
+    from learnbyai_research.contractflow_v2 import (
+        contract_from_dict,
+        parse_sparse_contract_payload,
+    )
+
+    compile_prompt = build_sparse_contract_prompt("Write a 4-section chapter with a worked example in Section 2.")
+    assert '"state_watches"' in compile_prompt
+    assert 'Leave "state_watches" empty ([])' in compile_prompt
+
+    parsed = parse_sparse_contract_payload(
+        {
+            "global_brief": "Four-section optimization chapter.",
+            "total_units": 4,
+            "unit_label": "Section",
+            "global_invariants": ["Use eta for learning rate."],
+            "rules": [
+                {"scope": "single", "index": 2, "obligation": "Author quadratic a, b and initial c."},
+                {"scope": "single", "index": 4, "obligation": "Audit final table reusing Section 2 values."},
+            ],
+            "state_watches": [
+                {"unit_index": 2, "track": "Chosen a, b, theta^(0), and initial c"},
+                {"index": 2, "description": "Chosen a, b, theta^(0), and initial c"},
+                {"unit_index": 99, "track": "out of range ignored"},
+            ],
+        },
+        fallback_prompt="Optimization chapter",
+    )
+    assert len(parsed.state_watches) == 1
+    assert parsed.state_watches[0].unit_index == 2
+    roundtrip = contract_from_dict(parsed.to_dict())
+    assert roundtrip.to_dict() == parsed.to_dict()
+
+    class FrozenStateMockLLM:
+        model = "frozen-mock"
+
+        def __init__(self) -> None:
+            self.extract_calls: list[str] = []
+            self.draft_prompts: list[str] = []
+            self.review_prompts: list[str] = []
+            self.repair_prompts: list[str] = []
+            self.failed_u4_once = False
+
+        def complete(self, prompt: str, **kwargs) -> str:
+            if "CONTRACTFLOW_SPARSE_CONTRACT_JSON" in prompt:
+                return json.dumps(
+                    {
+                        "global_brief": "Four-section optimization chapter.",
+                        "total_units": 4,
+                        "unit_label": "Section",
+                        "global_invariants": ["Use eta for learning rate."],
+                        "rules": [
+                            {"scope": "single", "index": 2, "obligation": "Author concrete a, b and initial c."},
+                            {"scope": "single", "index": 4, "obligation": "Verify Section 2 a, b and c in summary."},
+                        ],
+                        "state_watches": [
+                            {"unit_index": 2, "track": "Chosen a, b, and initial c"},
+                        ],
+                    }
+                )
+            if "CONTRACTFLOW_DRAFT_UNITS" in prompt:
+                self.draft_prompts.append(prompt)
+                match = re.search(r"Write ONLY the requested units: (\[[^\]]+\])", prompt)
+                indices = json.loads(match.group(1))
+                return "\n".join(
+                    f"<<<UNIT {idx}>>>\n"
+                    + (
+                        "Section 2 chooses a=2, b=40, c=2.5 for the benchmark quadratic "
+                        if idx == 2
+                        else f"Section {idx} continues with coherent technical analysis "
+                    )
+                    + ("word " * 20)
+                    + f"\n<<<END UNIT {idx}>>>"
+                    for idx in indices
+                )
+            if "CONTRACTFLOW_REVIEW_UNITS_JSON" in prompt:
+                self.review_prompts.append(prompt)
+                raw_json = prompt.split("UNITS_JSON:\n", 1)[1].strip()
+                items = json.loads(raw_json)
+                results = []
+                for item in items:
+                    idx = int(item["index"])
+                    if idx == 4 and not self.failed_u4_once:
+                        self.failed_u4_once = True
+                        results.append(
+                            {
+                                "index": 4,
+                                "passed": False,
+                                "missing_obligations": ["Verify Section 2 a, b and c in summary."],
+                                "issues": ["Did not restate a=2, b=40, c=2.5 from FROZEN_STATE"],
+                            }
+                        )
+                    else:
+                        results.append({"index": idx, "passed": True, "missing_obligations": [], "issues": []})
+                return json.dumps({"results": results})
+            if "CONTRACTFLOW_REPAIR_SINGLE_UNIT" in prompt or "CONTRACTFLOW_REPAIR_UNITS" in prompt:
+                self.repair_prompts.append(prompt)
+                return "Revised Section 4 restating exact a=2, b=40, c=2.5 from Section 2 " + ("fix " * 20)
+            if "CONTRACTFLOW_FREEZE_STATE_JSON" in prompt:
+                self.extract_calls.append(prompt)
+                return json.dumps(
+                    {
+                        "entries": [
+                            "[Unit 2] Quadratic: a=2, b=40",
+                            "Initial clipping threshold: c=2.5",
+                            "Extra 3",
+                            "Extra 4",
+                            "Extra 5",
+                            "Extra 6",
+                            "Extra 7 should be capped",
+                        ]
+                    }
+                )
+            return "{}"
+
+        def completion_metadata(self) -> dict:
+            return {"finish_reason": "stop"}
+
+        def completion_history(self) -> list[dict]:
+            return []
+
+    llm = FrozenStateMockLLM()
+    ckpt = tmp_path / "frozen_ckpt.json"
+    result = run_contractflow(
+        "Write a 4-section optimization chapter.",
+        llm,
+        config=FlowConfig(
+            batch_size=2,
+            use_contracts=True,
+            use_review_repair=True,
+            use_state_memory=True,
+            max_frozen_entries_per_unit=6,
+        ),
+        total_units=4,
+        unit_label="Section",
+        min_words=15,
+        max_words=45,
+        checkpoint_path=ckpt,
+    )
+    # Extraction triggered ONLY once (for watched Unit 2), capped at 6 entries, no double prefix
+    assert len(llm.extract_calls) == 1
+    frozen = result["metadata"]["frozen_state"]
+    assert len(frozen) == 6
+    assert frozen[0] == "[Unit 2] Quadratic: a=2, b=40"
+    assert frozen[1] == "[Unit 2] Initial clipping threshold: c=2.5"
+    assert all("Extra 7" not in entry for entry in frozen)
+
+    # Window 1 draft did NOT have FROZEN_STATE; Window 2 draft, review, and repair ALL received FROZEN_STATE + ROLLING_STATE
+    assert "FROZEN_STATE" not in llm.draft_prompts[0]
+    assert "FROZEN_STATE" in llm.draft_prompts[1]
+    assert "[Unit 2] Quadratic: a=2, b=40" in llm.draft_prompts[1]
+    assert "ROLLING_STATE" in llm.draft_prompts[1]
+    assert any("FROZEN_STATE" in p and "c=2.5" in p for p in llm.review_prompts)
+    assert any("FROZEN_STATE" in p and "c=2.5" in p for p in llm.repair_prompts)
+
+    # Checkpoint persists frozen_state and resumes cleanly with zero calls
+    saved = json.loads(ckpt.read_text(encoding="utf-8"))
+    assert saved["frozen_state"] == frozen
+    llm_resume = FrozenStateMockLLM()
+    resumed = run_contractflow(
+        "Write a 4-section optimization chapter.",
+        llm_resume,
+        config=FlowConfig(batch_size=2, use_contracts=True, use_review_repair=True, use_state_memory=True),
+        total_units=4,
+        unit_label="Section",
+        min_words=15,
+        max_words=45,
+        checkpoint_path=ckpt,
+    )
+    assert resumed["metadata"]["frozen_state"] == frozen
+    assert llm_resume.extract_calls == []
+
+    # Opting out via use_state_memory=False makes zero extraction calls
+    llm_off = FrozenStateMockLLM()
+    off_res = run_contractflow(
+        "Write a 4-section optimization chapter.",
+        llm_off,
+        config=FlowConfig(batch_size=2, use_contracts=True, use_review_repair=True, use_state_memory=False),
+        total_units=4,
+        unit_label="Section",
+        min_words=15,
+        max_words=45,
+    )
+    assert llm_off.extract_calls == []
+    assert off_res["metadata"]["frozen_state"] == []
