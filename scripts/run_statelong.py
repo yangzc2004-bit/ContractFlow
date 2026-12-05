@@ -302,6 +302,7 @@ def run_state_ledger_statelong(
 def select_items(
     items: list[dict[str, Any]],
     *,
+    split: str = "all",
     tiers: list[str] | None = None,
     ids: list[str] | None = None,
     limit: int | None = None,
@@ -309,6 +310,9 @@ def select_items(
     num_shards: int = 1,
 ) -> list[dict[str, Any]]:
     filtered = list(items)
+    if split and split != "all":
+        wanted_split = split.strip().lower()
+        filtered = [it for it in filtered if str(it.get("split", "")).strip().lower() == wanted_split]
     if tiers:
         allowed = {t.upper() for t in tiers}
         filtered = [it for it in filtered if str(it.get("length_tier", "")).upper() in allowed]
@@ -396,6 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["direct", "chunked", "cfv2_no_state", "cfv2", "state_ledger"],
         default=["direct", "cfv2"],
     )
+    parser.add_argument("--split", choices=["all", "core", "extended"], default="all", help="Benchmark split to run (default: all).")
     parser.add_argument("--tiers", nargs="+", choices=["16K", "32K"], default=None)
     parser.add_argument("--ids", nargs="+", default=None)
     parser.add_argument("--limit", type=positive_int, default=None)
@@ -532,12 +537,13 @@ def main() -> None:
     all_items = load_prompts_jsonl(args.prompts)
     run_dir = Path(args.run_dir)
     if args.export_only:
-        export_items = select_items(all_items, tiers=args.tiers, ids=args.ids, limit=args.limit)
+        export_items = select_items(all_items, split=args.split, tiers=args.tiers, ids=args.ids, limit=args.limit)
         export_predictions(export_items, run_dir, args.systems)
         return
 
     selected = select_items(
         all_items,
+        split=args.split,
         tiers=args.tiers,
         ids=args.ids,
         limit=args.limit,
