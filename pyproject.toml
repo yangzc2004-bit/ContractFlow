@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "contractflow"
 version = "0.1.0"
-description = "ContractFlow: Compile-Once Sparse Contract Verification and Self-Bootstrapped Post-Training for Long-Form Generation."
+description = "ContractFlow: A model-agnostic, contract-guided generation harness and self-bootstrapped post-training pipeline for ultra-long-form generation."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

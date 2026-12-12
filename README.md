@@ -1,26 +1,26 @@
 # ContractFlow
 
-**ContractFlow** is a general, zero-hardcoding framework for **verifiable constraint-following in long-form generation (16K–32K tokens)**, together with its **self-bootstrapped post-training pipeline** that internalizes structured contract planning into single-pass open-weight models.
+**ContractFlow** is a model-agnostic, zero-hardcoding **generation harness** for reliable constraint-following in ultra-long-form generation (16K–32K tokens). Wrapping any OpenAI-compatible LLM, it compiles a prompt into a sparse execution contract, drafts in context-isolated windows with frozen cross-section state, and enforces localized sparse review and monotonic repair—paired with a **self-bootstrapped post-training pipeline** that distills harness-verified trajectories back into single-pass open-weight models.
 
 ## Overview
 
 Long-form generation fails under complex structural, periodic, and stateful constraints because models forget distant obligations, drift across sections, or truncate early. ContractFlow addresses this in two stages:
 
-1. **Inference-Time Execution (`contractflow/`)**:
+1. **Inference-Time Generation Harness (`contractflow/`)**:
    - **Compile-Once Sparse Contract Compiler**: Compiles an arbitrary user prompt into a compact JSON specification (`global_brief`, `global_invariants`, `rules` over `all`/`single`/`range`/`every` scopes, and optional `state_watches`) in a single LLM call, then deterministically expands rules into per-unit obligations.
    - **Context-Isolated Windowed Drafting**: Generates consecutive document units inside bounded windows with rolling continuity context and deterministic singleton fallback if any unit is omitted or truncated.
    - **Sparse Two-Tier Review & Monotonic Repair**: Runs structural checks on every unit, triggers semantic review *only* on units with non-empty obligations (or global invariants), and accepts localized repairs monotonically.
    - **Contract-Guided Frozen State Memory**: When `state_watches` are active, maintains an append-only table of frozen cross-section invariants across windows.
 
 2. **Self-Bootstrapped Post-Training (`posttrain/`)**:
-   - Uses ContractFlow itself to synthesize verified long-form trajectories across diverse open-ended and structured domains, and pairs them into matched **Direct-SFT** vs. **Contract-Prefix-SFT** (`<contract>...</contract>` planning prefix) supervision mixes.
+   - Uses the ContractFlow harness itself to synthesize verified long-form trajectories across diverse open-ended and structured domains, and pairs them into matched **Direct-SFT** vs. **Contract-Prefix-SFT** (`<contract>...</contract>` planning prefix) supervision mixes.
    - Supports chunked cross-entropy (`--ce-chunk-size`), sample-weighted loss (`--loss-weighting sample`), and configurable LoRA target exclusions (e.g., freezing recurrent gating projections `in_proj_a`/`in_proj_b` on hybrid Gated DeltaNet architectures such as Qwen3.5).
 
 ## Repository Layout
 
 ```text
 ContractFlow/
-├── contractflow/                 # Zero-dependency core runtime
+├── contractflow/                 # Zero-dependency core generation harness
 │   ├── __init__.py               # Public Python API
 │   ├── core.py                   # Sparse compiler, windowed drafting, review/repair, state memory
 │   ├── llm.py                    # OpenAI-compatible HTTP/SSE client (chat & responses APIs)
