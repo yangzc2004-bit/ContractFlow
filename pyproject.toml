@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contractflow"
+version = "0.1.0"
+description = "ContractFlow: Compile-Once Sparse Contract Verification and Self-Bootstrapped Post-Training for Long-Form Generation."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.3",
+    "transformers>=4.46",
+    "peft>=0.13",
+    "accelerate>=0.34",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["contractflow*", "benchmarks*", "posttrain*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
